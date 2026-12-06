@@ -3,72 +3,72 @@
  "doc_path": "docs/CI-PIPELINE.md",
  "title": "bouncerdata pipeline",
  "about": "The three daily GitHub Actions workflows in this repo that feed the cricket models and the site, in the order the data flows: the Cricsheet sync (ball-by-ball results onto the cricsheet release), the Cricinfo scrape (Hawkeye ball data and fixtures onto the cricinfo release, which then starts the predictions run in the bouncer repo), and the blog data build (aggregates the releases into the files the site reads from R2). The predictions run itself lives in the bouncer repo and has its own guide there. The Fox Sports scrape (foxsports-daily.yml) is left out: it starts nothing, and nothing in the predictions run or the blog build reads its release (checked by searching run_predictions_gha.R and build-blog-data.yml for it; whether the local heavy pipeline uses it was not checked). The heavy model-training pipeline (the 15 steps in bouncer's ARCHITECTURE.md) runs by hand on Pete's machine, not in CI, so it is not here.",
- "newest_run_utc": "2026-11-29T20:38:22Z",
- "newest_run_sydney": "30 Nov 2026, 7:38am",
+ "newest_run_utc": "2026-12-06T20:35:18Z",
+ "newest_run_sydney": "7 Dec 2026, 7:35am",
  "pipelines": [
   {
    "name": "Cricsheet daily sync",
    "workflow": "cricsheet-daily.yml",
    "about": "Checks Cricsheet for matches added in the last 7 days that are not yet on the cricsheet release, and adds them. Most days there is nothing new and the run is a roughly 100 second no-op (reads the manifest, downloads the small recent-matches zip, finds no new match ids, exits): in the last 60 successful runs up to 25 Nov 2026, 56 were no-ops, 3 were incremental syncs where the sync step took 64 to 73 s, and 1 was a manual forced full rebuild where it took 1,524 s. Only scheduled runs are counted here, so the five runs below are the everyday no-op. When there are new matches the sync step also downloads the existing parquet files, merges the new matches in, rebuilds the manifest and uploads; a full rebuild downloads all_json.zip and re-parses every match. The slowest steps in the table are GitHub runner setup (installing R and the bouncer package), which varies a lot from day to day: 2 of the 5 runs below took 26 and 51 minutes only because Setup R or Install R dependencies stalled (21 and 45 minutes in the worst case), not because of any sync work.",
    "triggers": "GitHub's own schedule, set for 6pm Sydney time in summer (5pm in winter) but started hours late in recent runs. It can also be run by hand, with a 'force full rebuild' option; manual runs are not counted here. It starts no other workflow: the predictions run and the blog build read its release files (matches.parquet and players.parquet on the cricsheet release) when they next run.",
-   "median_s": 97.0,
-   "min_s": 82.0,
-   "max_s": 183.0,
+   "median_s": 140.0,
+   "min_s": 89.0,
+   "max_s": 194.0,
    "runs": [
     {
-     "id": 46281806145,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/46281806145",
+     "id": 47671557535,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/47671557535",
      "event": "schedule",
      "branch": "main",
      "title": "Cricsheet Daily Sync",
-     "started_utc": "2026-11-29T16:03:12Z",
-     "started_sydney": "30 Nov 2026, 3:03am",
-     "wall_s": 98.0,
+     "started_utc": "2026-12-06T16:12:06Z",
+     "started_sydney": "7 Dec 2026, 3:12am",
+     "wall_s": 95.0,
      "queued_s": 2.0
     },
     {
-     "id": 46162841564,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/46162841564",
+     "id": 47540335709,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/47540335709",
      "event": "schedule",
      "branch": "main",
      "title": "Cricsheet Daily Sync",
-     "started_utc": "2026-11-28T16:00:45Z",
-     "started_sydney": "29 Nov 2026, 3:00am",
-     "wall_s": 183.0,
+     "started_utc": "2026-12-05T16:09:25Z",
+     "started_sydney": "6 Dec 2026, 3:09am",
+     "wall_s": 140.0,
      "queued_s": 2.0
     },
     {
-     "id": 46040620240,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/46040620240",
+     "id": 47367961242,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/47367961242",
      "event": "schedule",
      "branch": "main",
      "title": "Cricsheet Daily Sync",
-     "started_utc": "2026-11-27T17:17:17Z",
-     "started_sydney": "28 Nov 2026, 4:17am",
-     "wall_s": 84.0,
-     "queued_s": 2.0
+     "started_utc": "2026-12-04T15:43:30Z",
+     "started_sydney": "5 Dec 2026, 2:43am",
+     "wall_s": 147.0,
+     "queued_s": 3.0
     },
     {
-     "id": 45868979821,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/45868979821",
+     "id": 47069578289,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/47069578289",
      "event": "schedule",
      "branch": "main",
      "title": "Cricsheet Daily Sync",
-     "started_utc": "2026-11-26T17:35:11Z",
-     "started_sydney": "27 Nov 2026, 4:35am",
-     "wall_s": 97.0,
-     "queued_s": 2.0
+     "started_utc": "2026-12-03T08:46:29Z",
+     "started_sydney": "3 Dec 2026, 7:46pm",
+     "wall_s": 194.0,
+     "queued_s": 3.0
     },
     {
-     "id": 45462469067,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/45462469067",
+     "id": 46807400463,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/46807400463",
      "event": "schedule",
      "branch": "main",
      "title": "Cricsheet Daily Sync",
-     "started_utc": "2026-11-24T18:42:50Z",
-     "started_sydney": "25 Nov 2026, 5:42am",
-     "wall_s": 82.0,
-     "queued_s": 2.0
+     "started_utc": "2026-12-02T04:06:10Z",
+     "started_sydney": "2 Dec 2026, 3:06pm",
+     "wall_s": 89.0,
+     "queued_s": 3.0
     }
    ],
    "jobs": [
@@ -76,11 +76,11 @@
      "name": "sync-cricsheet",
      "about": "Installs R and the bouncer package, then compares Cricsheet's last 7 days of matches with the cricsheet release and adds any that are missing",
      "legs": 1,
-     "median_s": 97.0,
-     "min_s": 82.0,
-     "max_s": 183.0,
-     "leg_median_s": 97.0,
-     "slowest_leg_median_s": 97.0,
+     "median_s": 140.0,
+     "min_s": 89.0,
+     "max_s": 194.0,
+     "leg_median_s": 140.0,
+     "slowest_leg_median_s": 140.0,
      "runs_seen": 5,
      "steps": [
       {
@@ -89,7 +89,7 @@
        "source": "builtin",
        "median_s": 2.0,
        "min_s": 1.0,
-       "max_s": 2.0,
+       "max_s": 3.0,
        "n": 5,
        "of": 5
       },
@@ -98,8 +98,8 @@
        "about": "Downloads this repo's code onto the machine",
        "source": "builtin",
        "median_s": 1.0,
-       "min_s": 0.0,
-       "max_s": 1.0,
+       "min_s": 1.0,
+       "max_s": 5.0,
        "n": 5,
        "of": 5
       },
@@ -107,9 +107,9 @@
        "name": "Setup R",
        "about": "Installs the current release of R (using the public package mirror)",
        "source": "config",
-       "median_s": 28.0,
-       "min_s": 26.0,
-       "max_s": 36.0,
+       "median_s": 30.0,
+       "min_s": 23.0,
+       "max_s": 71.0,
        "n": 5,
        "of": 5
       },
@@ -117,9 +117,9 @@
        "name": "Install system dependencies",
        "about": "Installs the Linux libraries (curl, ssl, xml) the R packages need to compile",
        "source": "config",
-       "median_s": 6.0,
+       "median_s": 8.0,
        "min_s": 5.0,
-       "max_s": 8.0,
+       "max_s": 11.0,
        "n": 5,
        "of": 5
       },
@@ -127,9 +127,9 @@
        "name": "Cache R packages",
        "about": "Restores the R packages saved by an earlier run, so they are not rebuilt",
        "source": "config",
-       "median_s": 2.0,
-       "min_s": 1.0,
-       "max_s": 3.0,
+       "median_s": 3.0,
+       "min_s": 2.0,
+       "max_s": 8.0,
        "n": 5,
        "of": 5
       },
@@ -137,9 +137,9 @@
        "name": "Install R dependencies",
        "about": "Installs httr2, jsonlite, arrow, piggyback, cli and dplyr, then installs the bouncer package from the dev branch on GitHub (which builds it)",
        "source": "config",
-       "median_s": 46.0,
-       "min_s": 38.0,
-       "max_s": 59.0,
+       "median_s": 47.0,
+       "min_s": 41.0,
+       "max_s": 55.0,
        "n": 5,
        "of": 5
       },
@@ -147,9 +147,9 @@
        "name": "Check for new matches and sync",
        "about": "The sync itself, an inline R script: downloads the manifest of match ids already on the cricsheet release, downloads Cricsheet's recently_added_7_json.zip, and stops with 'no new matches' if every id is already there. Otherwise it parses the new matches, merges them into the existing parquet files (matches, players, innings, powerplays, and ball-by-ball deliveries split by match type and gender), writes a new manifest and uploads everything to the cricsheet release, manifest last",
        "source": "config",
-       "median_s": 2.0,
+       "median_s": 4.0,
        "min_s": 2.0,
-       "max_s": 80.0,
+       "max_s": 69.0,
        "n": 5,
        "of": 5
       },
@@ -159,7 +159,7 @@
        "source": "config",
        "median_s": 0.0,
        "min_s": 0.0,
-       "max_s": 0.0,
+       "max_s": 1.0,
        "n": 5,
        "of": 5
       },
@@ -169,7 +169,7 @@
        "source": "builtin",
        "median_s": 0.0,
        "min_s": 0.0,
-       "max_s": 0.0,
+       "max_s": 1.0,
        "n": 5,
        "of": 5
       },
@@ -198,52 +198,52 @@
       "the stages of the sync script": [
        {
         "name": "Checking current state",
-        "median_s": 0.327961,
-        "min_s": 0.248774,
-        "max_s": 0.365066,
+        "median_s": 0.444159,
+        "min_s": 0.285586,
+        "max_s": 0.615957,
         "n": 5
        },
        {
         "name": "Downloading recent matches from Cricsheet",
-        "median_s": 1.201267,
-        "min_s": 0.619142,
-        "max_s": 1.648564,
+        "median_s": 1.451694,
+        "min_s": 1.268496,
+        "max_s": 1.647465,
         "n": 5
        },
        {
         "name": "Incremental Sync",
-        "median_s": 4.909795,
-        "min_s": 4.909795,
-        "max_s": 4.909795,
-        "n": 1
+        "median_s": 1.063657,
+        "min_s": 0.320722,
+        "max_s": 1.806592,
+        "n": 2
        },
        {
         "name": "Downloading existing parquet files",
-        "median_s": 6.338807,
-        "min_s": 6.338807,
-        "max_s": 6.338807,
-        "n": 1
+        "median_s": 5.604718,
+        "min_s": 4.869262,
+        "max_s": 6.340174,
+        "n": 2
        },
        {
         "name": "Merging new data",
-        "median_s": 46.643429,
-        "min_s": 46.643429,
-        "max_s": 46.643429,
-        "n": 1
+        "median_s": 29.2454685,
+        "min_s": 18.799934,
+        "max_s": 39.691003,
+        "n": 2
        },
        {
         "name": "Generating manifest",
-        "median_s": 0.08779,
-        "min_s": 0.08779,
-        "max_s": 0.08779,
-        "n": 1
+        "median_s": 0.0852415,
+        "min_s": 0.076352,
+        "max_s": 0.094131,
+        "n": 2
        },
        {
         "name": "Uploading to GitHub release",
-        "median_s": 18.038344,
-        "min_s": 18.038344,
-        "max_s": 18.038344,
-        "n": 1
+        "median_s": 13.740256500000001,
+        "min_s": 10.121839,
+        "max_s": 17.358674,
+        "n": 2
        }
       ]
      },
@@ -259,9 +259,9 @@
      "jobs": [
       "sync-cricsheet"
      ],
-     "median_s": 97.0,
-     "min_s": 82.0,
-     "max_s": 183.0,
+     "median_s": 140.0,
+     "min_s": 89.0,
+     "max_s": 194.0,
      "slowest": "sync-cricsheet",
      "parallel": false
     }
@@ -274,31 +274,31 @@
      "job": "sync-cricsheet",
      "step": "Install R dependencies",
      "about": "Installs httr2, jsonlite, arrow, piggyback, cli and dplyr, then installs the bouncer package from the dev branch on GitHub (which builds it)",
-     "median_s": 46.0
+     "median_s": 47.0
     },
     {
      "job": "sync-cricsheet",
      "step": "Setup R",
      "about": "Installs the current release of R (using the public package mirror)",
-     "median_s": 28.0
+     "median_s": 30.0
     },
     {
      "job": "sync-cricsheet",
      "step": "Install system dependencies",
      "about": "Installs the Linux libraries (curl, ssl, xml) the R packages need to compile",
-     "median_s": 6.0
+     "median_s": 8.0
     },
     {
      "job": "sync-cricsheet",
-     "step": "Set up job",
-     "about": "GitHub starts the machine and downloads the actions this job uses",
-     "median_s": 2.0
+     "step": "Check for new matches and sync",
+     "about": "The sync itself, an inline R script: downloads the manifest of match ids already on the cricsheet release, downloads Cricsheet's recently_added_7_json.zip, and stops with 'no new matches' if every id is already there. Otherwise it parses the new matches, merges them into the existing parquet files (matches, players, innings, powerplays, and ball-by-ball deliveries split by match type and gender), writes a new manifest and uploads everything to the cricsheet release, manifest last",
+     "median_s": 4.0
     },
     {
      "job": "sync-cricsheet",
      "step": "Cache R packages",
      "about": "Restores the R packages saved by an earlier run, so they are not rebuilt",
-     "median_s": 2.0
+     "median_s": 3.0
     }
    ]
   },
@@ -307,63 +307,63 @@
    "workflow": "cricinfo-daily.yml",
    "about": "Scrapes ESPN Cricinfo with a browser: ball-by-ball Hawkeye data, match details and scorecards for the newest series, plus a refresh of the status of upcoming fixtures. New files are merged into the combined files on the cricinfo release (one set per format and gender), then the predictions run is started. Only scheduled runs are counted; a manual run with a series list or the force option is a different amount of work.",
    "triggers": "GitHub's own schedule, set for 11pm Sydney time in summer (10pm in winter) but started hours late in recent runs. When it finishes, two things start by themselves: it sends a 'cricinfo-complete' dispatch that starts the Predictions Pipeline workflow in the bouncer repo, and its completion also starts the 'Build blog data' workflow in this repo (that run uses the previous predictions, a few minutes before the new ones are ready). A second 'Build blog data' run starts when the predictions finish. Those runs are not stitched into this one.",
-   "median_s": 1079.0,
-   "min_s": 898.0,
-   "max_s": 1149.0,
+   "median_s": 1306.0,
+   "min_s": 956.0,
+   "max_s": 1415.0,
    "runs": [
     {
-     "id": 46305452300,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/46305452300",
+     "id": 47696193119,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/47696193119",
      "event": "schedule",
      "branch": "main",
      "title": "Cricinfo Scrape",
-     "started_utc": "2026-11-29T20:15:20Z",
-     "started_sydney": "30 Nov 2026, 7:15am",
-     "wall_s": 1140.0,
+     "started_utc": "2026-12-06T20:12:45Z",
+     "started_sydney": "7 Dec 2026, 7:12am",
+     "wall_s": 1110.0,
+     "queued_s": 3.0
+    },
+    {
+     "id": 47563999700,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/47563999700",
+     "event": "schedule",
+     "branch": "main",
+     "title": "Cricinfo Scrape",
+     "started_utc": "2026-12-05T20:12:17Z",
+     "started_sydney": "6 Dec 2026, 7:12am",
+     "wall_s": 956.0,
      "queued_s": 2.0
     },
     {
-     "id": 46183113848,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/46183113848",
+     "id": 47420175254,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/47420175254",
      "event": "schedule",
      "branch": "main",
      "title": "Cricinfo Scrape",
-     "started_utc": "2026-11-28T19:48:54Z",
-     "started_sydney": "29 Nov 2026, 6:48am",
-     "wall_s": 982.0,
+     "started_utc": "2026-12-04T20:35:47Z",
+     "started_sydney": "5 Dec 2026, 7:35am",
+     "wall_s": 1322.0,
      "queued_s": 2.0
     },
     {
-     "id": 46067117723,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/46067117723",
+     "id": 47131707157,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/47131707157",
      "event": "schedule",
      "branch": "main",
      "title": "Cricinfo Scrape",
-     "started_utc": "2026-11-27T20:57:48Z",
-     "started_sydney": "28 Nov 2026, 7:57am",
-     "wall_s": 1079.0,
-     "queued_s": 2.0
+     "started_utc": "2026-12-03T14:52:22Z",
+     "started_sydney": "4 Dec 2026, 1:52am",
+     "wall_s": 1415.0,
+     "queued_s": 3.0
     },
     {
-     "id": 45896914203,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/45896914203",
+     "id": 46862268417,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/46862268417",
      "event": "schedule",
      "branch": "main",
      "title": "Cricinfo Scrape",
-     "started_utc": "2026-11-26T21:15:53Z",
-     "started_sydney": "27 Nov 2026, 8:15am",
-     "wall_s": 1149.0,
-     "queued_s": 2.0
-    },
-    {
-     "id": 45704663095,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/45704663095",
-     "event": "schedule",
-     "branch": "main",
-     "title": "Cricinfo Scrape",
-     "started_utc": "2026-11-25T21:28:29Z",
-     "started_sydney": "26 Nov 2026, 8:28am",
-     "wall_s": 898.0,
+     "started_utc": "2026-12-02T10:32:54Z",
+     "started_sydney": "2 Dec 2026, 9:32pm",
+     "wall_s": 1306.0,
      "queued_s": 3.0
     }
    ],
@@ -372,11 +372,11 @@
      "name": "scrape",
      "about": "Restores everything already on the cricinfo release, scrapes the new matches, merges them in, uploads the result and starts the predictions run",
      "legs": 1,
-     "median_s": 1079.0,
-     "min_s": 898.0,
-     "max_s": 1149.0,
-     "leg_median_s": 1079.0,
-     "slowest_leg_median_s": 1079.0,
+     "median_s": 1306.0,
+     "min_s": 956.0,
+     "max_s": 1415.0,
+     "leg_median_s": 1306.0,
+     "slowest_leg_median_s": 1306.0,
      "runs_seen": 5,
      "steps": [
       {
@@ -385,7 +385,7 @@
        "source": "builtin",
        "median_s": 1.0,
        "min_s": 1.0,
-       "max_s": 2.0,
+       "max_s": 3.0,
        "n": 5,
        "of": 5
       },
@@ -395,7 +395,7 @@
        "source": "builtin",
        "median_s": 2.0,
        "min_s": 1.0,
-       "max_s": 5.0,
+       "max_s": 6.0,
        "n": 5,
        "of": 5
       },
@@ -413,7 +413,7 @@
        "name": "Setup Python",
        "about": "Installs Python 3.12",
        "source": "config",
-       "median_s": 0.0,
+       "median_s": 1.0,
        "min_s": 0.0,
        "max_s": 1.0,
        "n": 5,
@@ -423,9 +423,9 @@
        "name": "Cache pip packages",
        "about": "Restores the Python packages saved by an earlier run",
        "source": "config",
-       "median_s": 1.0,
-       "min_s": 1.0,
-       "max_s": 15.0,
+       "median_s": 2.0,
+       "min_s": 0.0,
+       "max_s": 3.0,
        "n": 5,
        "of": 5
       },
@@ -433,9 +433,9 @@
        "name": "Install Python dependencies",
        "about": "Installs the packages in scripts/requirements-cricinfo.txt and the Playwright Chromium browser",
        "source": "config",
-       "median_s": 22.0,
+       "median_s": 40.0,
        "min_s": 19.0,
-       "max_s": 35.0,
+       "max_s": 47.0,
        "n": 5,
        "of": 5
       },
@@ -443,7 +443,7 @@
        "name": "Install Xvfb",
        "about": "Installs a virtual screen, because the scraper drives a full (not headless) browser to get past Cricinfo's bot checks",
        "source": "config",
-       "median_s": 0.0,
+       "median_s": 1.0,
        "min_s": 0.0,
        "max_s": 1.0,
        "n": 5,
@@ -453,9 +453,9 @@
        "name": "Restore previous data from release",
        "about": "Downloads every parquet file on the cricinfo release, stops if any of the 18 combined files or fixtures.parquet is missing, and records each file's row count and checksum so the upload step can refuse to shrink a file and skip files that did not change",
        "source": "config",
-       "median_s": 40.0,
-       "min_s": 36.0,
-       "max_s": 67.0,
+       "median_s": 68.0,
+       "min_s": 56.0,
+       "max_s": 81.0,
        "n": 5,
        "of": 5
       },
@@ -463,9 +463,9 @@
        "name": "Discover new series",
        "about": "Runs scripts/discover_series.py to find Cricinfo series not yet in scripts/series_list.csv (failure does not fail the run)",
        "source": "config",
-       "median_s": 19.0,
-       "min_s": 19.0,
-       "max_s": 22.0,
+       "median_s": 21.0,
+       "min_s": 17.0,
+       "max_s": 24.0,
        "n": 5,
        "of": 5
       },
@@ -473,9 +473,9 @@
        "name": "Commit updated series list",
        "about": "If new series were found, commits the updated scripts/series_list.csv and pushes it to the dev branch (does nothing when the list did not change)",
        "source": "config",
-       "median_s": 1.0,
+       "median_s": 2.0,
        "min_s": 0.0,
-       "max_s": 1.0,
+       "max_s": 2.0,
        "n": 5,
        "of": 5
       },
@@ -483,9 +483,9 @@
        "name": "Run scraper",
        "about": "Runs scripts/cricinfo_scraper.py: for up to 3 series per format (from series_list.csv and the series already in the saved files), scrapes up to 50 matches per series that do not yet have ball-by-ball data, and writes per-match balls, match and innings parquet files",
        "source": "config",
-       "median_s": 401.0,
-       "min_s": 236.0,
-       "max_s": 436.0,
+       "median_s": 545.0,
+       "min_s": 302.0,
+       "max_s": 644.0,
        "n": 5,
        "of": 5
       },
@@ -493,9 +493,9 @@
        "name": "Refresh fixture statuses",
        "about": "Runs the scraper again in fixtures-only mode over up to 150 series per format, so matches saved as upcoming do not stay stuck at 'PRE' (failure does not fail the run)",
        "source": "config",
-       "median_s": 437.0,
-       "min_s": 418.0,
-       "max_s": 464.0,
+       "median_s": 423.0,
+       "min_s": 378.0,
+       "max_s": 501.0,
        "n": 5,
        "of": 5
       },
@@ -505,7 +505,7 @@
        "source": "config",
        "median_s": 0.0,
        "min_s": 0.0,
-       "max_s": 1.0,
+       "max_s": 0.0,
        "n": 5,
        "of": 5
       },
@@ -513,8 +513,8 @@
        "name": "Create release if needed",
        "about": "Creates the cricinfo release if it does not exist yet",
        "source": "config",
-       "median_s": 0.0,
-       "min_s": 0.0,
+       "median_s": 1.0,
+       "min_s": 1.0,
        "max_s": 1.0,
        "n": 5,
        "of": 5
@@ -524,7 +524,7 @@
        "about": "Runs scripts/combine_cricinfo_parquets.py --merge: adds the new per-match files to the combined files, one per table (balls, match, innings) and format and gender",
        "source": "config",
        "median_s": 1.0,
-       "min_s": 0.0,
+       "min_s": 1.0,
        "max_s": 1.0,
        "n": 5,
        "of": 5
@@ -533,9 +533,9 @@
        "name": "Upload results to release",
        "about": "Uploads the combined files and fixtures.parquet to the cricinfo release (a new copy goes up before the old one is removed; a file that would have fewer rows than the one restored is refused; unchanged files are skipped), plus any per-match file the combined files do not yet hold",
        "source": "config",
-       "median_s": 135.0,
-       "min_s": 127.0,
-       "max_s": 159.0,
+       "median_s": 137.0,
+       "min_s": 104.0,
+       "max_s": 208.0,
        "n": 5,
        "of": 5
       },
@@ -543,7 +543,7 @@
        "name": "Dispatch predictions trigger",
        "about": "Sends a 'cricinfo-complete' event to the bouncer repo, which starts its Predictions Pipeline workflow",
        "source": "config",
-       "median_s": 1.0,
+       "median_s": 0.0,
        "min_s": 0.0,
        "max_s": 1.0,
        "n": 5,
@@ -600,9 +600,9 @@
      "jobs": [
       "scrape"
      ],
-     "median_s": 1079.0,
-     "min_s": 898.0,
-     "max_s": 1149.0,
+     "median_s": 1306.0,
+     "min_s": 956.0,
+     "max_s": 1415.0,
      "slowest": "scrape",
      "parallel": false
     }
@@ -613,33 +613,33 @@
    "slowest_steps": [
     {
      "job": "scrape",
-     "step": "Refresh fixture statuses",
-     "about": "Runs the scraper again in fixtures-only mode over up to 150 series per format, so matches saved as upcoming do not stay stuck at 'PRE' (failure does not fail the run)",
-     "median_s": 437.0
+     "step": "Run scraper",
+     "about": "Runs scripts/cricinfo_scraper.py: for up to 3 series per format (from series_list.csv and the series already in the saved files), scrapes up to 50 matches per series that do not yet have ball-by-ball data, and writes per-match balls, match and innings parquet files",
+     "median_s": 545.0
     },
     {
      "job": "scrape",
-     "step": "Run scraper",
-     "about": "Runs scripts/cricinfo_scraper.py: for up to 3 series per format (from series_list.csv and the series already in the saved files), scrapes up to 50 matches per series that do not yet have ball-by-ball data, and writes per-match balls, match and innings parquet files",
-     "median_s": 401.0
+     "step": "Refresh fixture statuses",
+     "about": "Runs the scraper again in fixtures-only mode over up to 150 series per format, so matches saved as upcoming do not stay stuck at 'PRE' (failure does not fail the run)",
+     "median_s": 423.0
     },
     {
      "job": "scrape",
      "step": "Upload results to release",
      "about": "Uploads the combined files and fixtures.parquet to the cricinfo release (a new copy goes up before the old one is removed; a file that would have fewer rows than the one restored is refused; unchanged files are skipped), plus any per-match file the combined files do not yet hold",
-     "median_s": 135.0
+     "median_s": 137.0
     },
     {
      "job": "scrape",
      "step": "Restore previous data from release",
      "about": "Downloads every parquet file on the cricinfo release, stops if any of the 18 combined files or fixtures.parquet is missing, and records each file's row count and checksum so the upload step can refuse to shrink a file and skip files that did not change",
-     "median_s": 40.0
+     "median_s": 68.0
     },
     {
      "job": "scrape",
      "step": "Install Python dependencies",
      "about": "Installs the packages in scripts/requirements-cricinfo.txt and the Playwright Chromium browser",
-     "median_s": 22.0
+     "median_s": 40.0
     }
    ]
   },
@@ -648,64 +648,64 @@
    "workflow": "build-blog-data.yml",
    "about": "Turns the rating, cricinfo, cricsheet and predictions files on the GitHub releases into the aggregated parquet files the inthegame-blog cricket pages read, and uploads them to the R2 store. Only the runs started by the predictions-complete dispatch are counted, because those run after the day's predictions are published; the run started by the Cricinfo scrape finishing is the same job with the previous predictions.",
    "triggers": "Three ways: a 'predictions-complete' dispatch sent by the bouncer repo's Predictions Pipeline when it finishes (the runs counted here), the Cricinfo Scrape workflow completing successfully, or by hand. It starts nothing: the site reads the R2 files.",
-   "median_s": 175.0,
-   "min_s": 170.0,
-   "max_s": 197.0,
+   "median_s": 185.0,
+   "min_s": 171.0,
+   "max_s": 237.0,
    "runs": [
     {
-     "id": 46307441153,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/46307441153",
+     "id": 47698349699,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/47698349699",
      "event": "repository_dispatch",
      "branch": "main",
      "title": "predictions-complete",
-     "started_utc": "2026-11-29T20:38:22Z",
-     "started_sydney": "30 Nov 2026, 7:38am",
-     "wall_s": 197.0,
-     "queued_s": 126.0
+     "started_utc": "2026-12-06T20:35:18Z",
+     "started_sydney": "7 Dec 2026, 7:35am",
+     "wall_s": 177.0,
+     "queued_s": 124.0
     },
     {
-     "id": 46184700873,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/46184700873",
+     "id": 47424207449,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/47424207449",
      "event": "repository_dispatch",
      "branch": "main",
      "title": "predictions-complete",
-     "started_utc": "2026-11-28T20:09:03Z",
-     "started_sydney": "29 Nov 2026, 7:09am",
-     "wall_s": 174.0,
-     "queued_s": 107.0
+     "started_utc": "2026-12-04T21:01:10Z",
+     "started_sydney": "5 Dec 2026, 8:01am",
+     "wall_s": 237.0,
+     "queued_s": 65.0
     },
     {
-     "id": 46069343424,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/46069343424",
+     "id": 47286981319,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/47286981319",
      "event": "repository_dispatch",
      "branch": "main",
      "title": "predictions-complete",
-     "started_utc": "2026-11-27T21:19:57Z",
-     "started_sydney": "28 Nov 2026, 8:19am",
-     "wall_s": 181.0,
-     "queued_s": 138.0
+     "started_utc": "2026-12-04T07:09:50Z",
+     "started_sydney": "4 Dec 2026, 6:09pm",
+     "wall_s": 185.0,
+     "queued_s": 2.0
     },
     {
-     "id": 45899336717,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/45899336717",
+     "id": 47136905845,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/47136905845",
      "event": "repository_dispatch",
      "branch": "main",
      "title": "predictions-complete",
-     "started_utc": "2026-11-26T21:38:57Z",
-     "started_sydney": "27 Nov 2026, 8:38am",
-     "wall_s": 175.0,
-     "queued_s": 131.0
+     "started_utc": "2026-12-03T15:21:07Z",
+     "started_sydney": "4 Dec 2026, 2:21am",
+     "wall_s": 191.0,
+     "queued_s": 175.0
     },
     {
-     "id": 45707216827,
-     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/45707216827",
+     "id": 46557207252,
+     "url": "https://github.com/peteowen1/bouncerdata/actions/runs/46557207252",
      "event": "repository_dispatch",
      "branch": "main",
      "title": "predictions-complete",
-     "started_utc": "2026-11-25T21:46:35Z",
-     "started_sydney": "26 Nov 2026, 8:46am",
-     "wall_s": 170.0,
-     "queued_s": 79.0
+     "started_utc": "2026-12-01T01:57:12Z",
+     "started_sydney": "1 Dec 2026, 12:57pm",
+     "wall_s": 171.0,
+     "queued_s": 66.0
     }
    ],
    "jobs": [
@@ -713,11 +713,11 @@
      "name": "build",
      "about": "Downloads the source files from the releases, runs scripts/build_blog_data.R, and uploads the results to R2",
      "legs": 1,
-     "median_s": 175.0,
-     "min_s": 170.0,
-     "max_s": 197.0,
-     "leg_median_s": 175.0,
-     "slowest_leg_median_s": 175.0,
+     "median_s": 185.0,
+     "min_s": 171.0,
+     "max_s": 237.0,
+     "leg_median_s": 185.0,
+     "slowest_leg_median_s": 185.0,
      "runs_seen": 5,
      "steps": [
       {
@@ -726,7 +726,7 @@
        "source": "builtin",
        "median_s": 2.0,
        "min_s": 2.0,
-       "max_s": 4.0,
+       "max_s": 3.0,
        "n": 5,
        "of": 5
       },
@@ -736,7 +736,7 @@
        "source": "builtin",
        "median_s": 1.0,
        "min_s": 1.0,
-       "max_s": 4.0,
+       "max_s": 1.0,
        "n": 5,
        "of": 5
       },
@@ -744,9 +744,9 @@
        "name": "Run r-lib/actions/setup-r@v2",
        "about": "Installs R",
        "source": "builtin",
-       "median_s": 25.0,
-       "min_s": 20.0,
-       "max_s": 53.0,
+       "median_s": 31.0,
+       "min_s": 22.0,
+       "max_s": 37.0,
        "n": 5,
        "of": 5
       },
@@ -754,9 +754,9 @@
        "name": "Run r-lib/actions/setup-r-dependencies@v2",
        "about": "Installs the R packages this repo needs (from a cache when it can)",
        "source": "builtin",
-       "median_s": 31.0,
-       "min_s": 24.0,
-       "max_s": 33.0,
+       "median_s": 33.0,
+       "min_s": 26.0,
+       "max_s": 38.0,
        "n": 5,
        "of": 5
       },
@@ -764,9 +764,9 @@
        "name": "Download source parquets",
        "about": "Downloads the player, team and venue skill files for T20, ODI and Test from the player_rating, team_rating and venue_rating releases",
        "source": "config",
-       "median_s": 19.0,
+       "median_s": 31.0,
        "min_s": 14.0,
-       "max_s": 43.0,
+       "max_s": 46.0,
        "n": 5,
        "of": 5
       },
@@ -776,7 +776,7 @@
        "source": "config",
        "median_s": 1.0,
        "min_s": 1.0,
-       "max_s": 1.0,
+       "max_s": 2.0,
        "n": 5,
        "of": 5
       },
@@ -784,7 +784,7 @@
        "name": "Download player rating history",
        "about": "Downloads the rating history file from the player-rating-v2 release (the run carries on without it if missing)",
        "source": "config",
-       "median_s": 1.0,
+       "median_s": 0.0,
        "min_s": 0.0,
        "max_s": 1.0,
        "n": 5,
@@ -794,7 +794,7 @@
        "name": "Download player rating TSA",
        "about": "Downloads the TSA player rating file from the player-rating-tsa release (the run fails if it is missing)",
        "source": "config",
-       "median_s": 0.0,
+       "median_s": 1.0,
        "min_s": 0.0,
        "max_s": 1.0,
        "n": 5,
@@ -814,7 +814,7 @@
        "name": "Download player enrichment (optional)",
        "about": "Downloads bouncer_player_details.parquet (country, birth date, styles) from the player_details release; optional",
        "source": "config",
-       "median_s": 0.0,
+       "median_s": 1.0,
        "min_s": 0.0,
        "max_s": 1.0,
        "n": 5,
@@ -824,9 +824,9 @@
        "name": "Download cricinfo balls data",
        "about": "Downloads the combined Cricinfo ball and innings files for men's T20I, ODI and Test from the cricinfo release; optional",
        "source": "config",
-       "median_s": 6.0,
+       "median_s": 7.0,
        "min_s": 6.0,
-       "max_s": 9.0,
+       "max_s": 8.0,
        "n": 5,
        "of": 5
       },
@@ -834,7 +834,7 @@
        "name": "Download predictions",
        "about": "Downloads predictions.parquet from the predictions-latest release; optional",
        "source": "config",
-       "median_s": 1.0,
+       "median_s": 0.0,
        "min_s": 0.0,
        "max_s": 1.0,
        "n": 5,
@@ -845,8 +845,8 @@
        "about": "Runs scripts/build_blog_data.R, which writes the blog's aggregated parquet files into the blog folder",
        "source": "config",
        "median_s": 19.0,
-       "min_s": 13.0,
-       "max_s": 23.0,
+       "min_s": 15.0,
+       "max_s": 22.0,
        "n": 5,
        "of": 5
       },
@@ -854,9 +854,9 @@
        "name": "Run actions/setup-node@v7",
        "about": "Installs Node 20, needed for the Cloudflare upload tool",
        "source": "config",
-       "median_s": 5.0,
-       "min_s": 4.0,
-       "max_s": 7.0,
+       "median_s": 4.0,
+       "min_s": 3.0,
+       "max_s": 6.0,
        "n": 5,
        "of": 5
       },
@@ -865,8 +865,8 @@
        "about": "Installs wrangler and uploads each blog/*.parquet file to the inthegame-data store under cricket/ on Cloudflare R2",
        "source": "config",
        "median_s": 57.0,
-       "min_s": 43.0,
-       "max_s": 64.0,
+       "min_s": 52.0,
+       "max_s": 63.0,
        "n": 5,
        "of": 5
       },
@@ -876,7 +876,7 @@
        "source": "builtin",
        "median_s": 0.0,
        "min_s": 0.0,
-       "max_s": 0.0,
+       "max_s": 1.0,
        "n": 5,
        "of": 5
       },
@@ -884,7 +884,7 @@
        "name": "Post Run r-lib/actions/setup-r-dependencies@v2",
        "about": "Clean-up for an earlier step (saves caches, removes credentials)",
        "source": "builtin",
-       "median_s": 1.0,
+       "median_s": 0.0,
        "min_s": 0.0,
        "max_s": 1.0,
        "n": 5,
@@ -921,9 +921,9 @@
      "jobs": [
       "build"
      ],
-     "median_s": 175.0,
-     "min_s": 170.0,
-     "max_s": 197.0,
+     "median_s": 185.0,
+     "min_s": 171.0,
+     "max_s": 237.0,
      "slowest": "build",
      "parallel": false
     }
@@ -942,19 +942,19 @@
      "job": "build",
      "step": "Run r-lib/actions/setup-r-dependencies@v2",
      "about": "Installs the R packages this repo needs (from a cache when it can)",
-     "median_s": 31.0
+     "median_s": 33.0
     },
     {
      "job": "build",
      "step": "Run r-lib/actions/setup-r@v2",
      "about": "Installs R",
-     "median_s": 25.0
+     "median_s": 31.0
     },
     {
      "job": "build",
      "step": "Download source parquets",
      "about": "Downloads the player, team and venue skill files for T20, ODI and Test from the player_rating, team_rating and venue_rating releases",
-     "median_s": 19.0
+     "median_s": 31.0
     },
     {
      "job": "build",
