@@ -131,25 +131,9 @@ Core tables: `players.parquet`, `team_elo.parquet`, `manifest.json`
 
 ## Database Schema (bouncer.duckdb)
 
-Uses DuckDB schemas: `cricsheet.*`, `cricinfo.*`, `main.*` (see `bouncer/CLAUDE.md` for full column details).
+Uses DuckDB schemas: `cricsheet.*`, `cricinfo.*`, `main.*`. The table list, column names and delivery ID format are in `bouncer/CLAUDE.md` (Database Schema); `cricsheet.deliveries` is partitioned by match_type/gender in the parquet exports.
 
-- **cricsheet.matches**: Match metadata (teams, venue, outcome)
-- **cricsheet.deliveries**: Ball-by-ball data (partitioned by match_type/gender in parquet exports)
-- **cricsheet.players**: Player registry with IDs
-- **cricsheet.match_innings**: Innings summaries
-- **cricsheet.innings_powerplays**: Powerplay periods
-- **cricinfo.matches**: Match metadata (Hawkeye source info)
-- **cricinfo.balls**: Ball-by-ball with Hawkeye fields
-- **cricinfo.innings**: Batting scorecards
-- **cricinfo.fixtures**: Schedule/results index
-- **main.team_elo**: Team ELO ratings per match
-- **main.{format}_player_skill**: Player skill indices (test, odi, t20)
-- **main.{format}_3way_elo**: 3-way ELO ratings (batter, bowler, venue)
-- **main.{format}_team_skill**: Team batting/bowling skill indices
-- **main.{format}_venue_skill**: Venue run/wicket/boundary rates
-- **main.{format}_score_projection**: Projected scores per delivery
-
-See `bouncer/CLAUDE.md` for full schema details including column names and delivery ID format.
+The live 3-way ELO tables are `main.{gender}_{format}_3way_elo` (e.g. `mens_t20_3way_elo`). The unprefixed `{format}_3way_elo` names are legacy and unpopulated (bouncerverse#63); do not read them.
 
 ## Required Secrets (GitHub Actions)
 
