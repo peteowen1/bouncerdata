@@ -25,7 +25,7 @@ matches <- query_matches(match_type = "t20", season = "2024")
 
 | File/Directory | Size | Description |
 |----------------|------|-------------|
-| `bouncer.duckdb` | ~8 GB | Main DuckDB database |
+| `bouncer.duckdb` | ~22 GB (as of 2026-09-17) | Main DuckDB database |
 | `models/` | ~50 MB | Trained XGBoost models (.ubj, .rds) |
 | `fox_cricket/` | ~100 MB | Fox Sports ball-by-ball data |
 | `parquet/` | Variable | Exported parquet files for releases |
@@ -39,7 +39,7 @@ The DuckDB database contains cricket data from [Cricsheet](https://cricsheet.org
 | Table | ~Rows | Description |
 |-------|-------|-------------|
 | `matches` | 15,000+ | Match metadata - teams, venue, outcome, officials |
-| `deliveries` | 6,000,000+ | Ball-by-ball data - runs, wickets, extras, context |
+| `deliveries` | 10,900,000+ | Ball-by-ball data - runs, wickets, extras, context |
 | `players` | 25,000+ | Player registry - name, country, DOB, styles |
 | `match_innings` | 50,000+ | Innings summaries - totals, declarations, targets |
 | `innings_powerplays` | 30,000+ | Powerplay periods per innings |
@@ -48,8 +48,7 @@ The DuckDB database contains cricket data from [Cricsheet](https://cricsheet.org
 
 | Table | Description |
 |-------|-------------|
-| `team_elo` | Game-level team ELO ratings |
-| `player_elo_history` | Historical player ELO by match |
+| `{gender}_{format}_3way_elo` | 3-way ELO ratings, e.g. `mens_t20_3way_elo` (the unprefixed `{format}_3way_elo` names are legacy and unpopulated) |
 | `t20/odi/test_player_skill` | Per-delivery player skill indices |
 | `t20/odi/test_team_skill` | Per-delivery team skill indices |
 | `t20/odi/test_venue_skill` | Per-delivery venue characteristics |
@@ -74,7 +73,14 @@ Data is distributed via GitHub Releases with these tags:
 |-----|---------|---------|
 | `cricsheet` | Cricsheet parquet files + manifest.json | Daily (automated) |
 | `foxsports` | Fox Sports combined parquets per format | Daily (automated) |
+| `cricinfo` | Cricinfo per-match tables (balls, match metadata, innings scorecards) plus combined bundles | Daily (automated) |
+| `player_rating` | Per-delivery player skill indices for all formats | After pipeline run |
+| `team_rating` | Per-delivery team skill indices for all formats | After pipeline run |
+| `venue_rating` | Per-delivery venue skill indices for all formats | After pipeline run |
 | `core` | Full database exports (matches, deliveries, players) | Manual |
+| `predictions-cache` | Cached pipeline aggregates for GHA predictions | Uploaded from bouncer |
+
+Other tags exist for the blog build (e.g. `player-rating-v2`, `player-rating-tsa`, `player_details`, `predictions-latest`); see `CLAUDE.md`.
 
 ### Parquet File Naming
 
@@ -93,6 +99,8 @@ GitHub Actions workflows run daily:
 |----------|----------|---------|
 | `cricsheet-daily.yml` | 7 AM UTC | Incremental Cricsheet sync |
 | `foxsports-daily.yml` | 10 AM UTC | Fox Sports scraping |
+| `cricinfo-daily.yml` | 12 PM UTC | ESPN Cricinfo ball-by-ball scraping |
+| `build-blog-data.yml` | Manual dispatch + after `predictions-complete`/Cricinfo Scrape | Aggregate skill data and upload to Cloudflare R2 for the blog |
 
 ### Manual Triggers
 
