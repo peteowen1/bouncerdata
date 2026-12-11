@@ -48,7 +48,6 @@ Rscript scripts/check_updates.R
 
 # Build player data for blog/website
 Rscript scripts/build_player_details.R   # Player detail pages
-Rscript scripts/build_player_lookup.R    # Player search/lookup data
 
 # Discover new Cricinfo series (uses Playwright + stealth)
 python scripts/discover_series.py --system-chrome --dry-run   # Preview only
