@@ -67,8 +67,8 @@ Workflows live in THIS repo (`.github/workflows/`) so `GITHUB_TOKEN` has release
 | `build-blog-data.yml` | Manual dispatch + after `predictions-complete`/Cricinfo Scrape | Aggregate skill data → Cloudflare R2 for blog/website |
 
 **Build Blog Data:**
-- Downloads skill parquets from `player_rating`, `team_rating`, `venue_rating` releases
-- Aggregates into compact leaderboard/ranking parquets (16 files: 12 leaderboard [batting/bowling/teams/venues × format] + 3 ball-by-ball [balls-{t20i,odi,test}] + player-names.parquet)
+- Downloads from releases: `player_rating`, `team_rating`, `venue_rating` (skill parquets), `player-rating-v2`, `player-rating-tsa`, `cricsheet` (`players.parquet`), `player_details`, `cricinfo` (combined ball bundles) and `predictions-latest` (`predictions.parquet`)
+- Aggregates with `scripts/build_blog_data.R` into compact parquets in `blog/`: the original 16 (12 leaderboard [batting/bowling/teams/venues × format] + 3 ball-by-ball [balls-{t20i,odi,test}] + player-names.parquet) plus `player-ratings-v2`, `player-values-v2`, `player-rating-tsa`, `player-rating-history-{bucket}` and `player-rating-top10-history`. The upload step sends every `blog/*.parquet`, so the script and workflow are the source of truth for the set
 - Uploads to Cloudflare R2 bucket `inthegame-data` via `wrangler`
 - Trigger: `gh workflow run build-blog-data.yml --repo peteowen1/bouncerdata --ref dev`
 
@@ -131,32 +131,16 @@ Core tables: `players.parquet`, `team_elo.parquet`, `manifest.json`
 
 ## Database Schema (bouncer.duckdb)
 
-Uses DuckDB schemas: `cricsheet.*`, `cricinfo.*`, `main.*` (see `bouncer/CLAUDE.md` for full column details).
+Uses DuckDB schemas: `cricsheet.*`, `cricinfo.*`, `main.*`. The table list, column names and delivery ID format are in `bouncer/CLAUDE.md` (Database Schema); `cricsheet.deliveries` is partitioned by match_type/gender in the parquet exports.
 
-- **cricsheet.matches**: Match metadata (teams, venue, outcome)
-- **cricsheet.deliveries**: Ball-by-ball data (partitioned by match_type/gender in parquet exports)
-- **cricsheet.players**: Player registry with IDs
-- **cricsheet.match_innings**: Innings summaries
-- **cricsheet.innings_powerplays**: Powerplay periods
-- **cricinfo.matches**: Match metadata (Hawkeye source info)
-- **cricinfo.balls**: Ball-by-ball with Hawkeye fields
-- **cricinfo.innings**: Batting scorecards
-- **cricinfo.fixtures**: Schedule/results index
-- **main.team_elo**: Team ELO ratings per match
-- **main.{format}_player_skill**: Player skill indices (test, odi, t20)
-- **main.{format}_3way_elo**: 3-way ELO ratings (batter, bowler, venue)
-- **main.{format}_team_skill**: Team batting/bowling skill indices
-- **main.{format}_venue_skill**: Venue run/wicket/boundary rates
-- **main.{format}_score_projection**: Projected scores per delivery
-
-See `bouncer/CLAUDE.md` for full schema details including column names and delivery ID format.
+The live 3-way ELO tables are `main.{gender}_{format}_3way_elo` (e.g. `mens_t20_3way_elo`). The unprefixed `{format}_3way_elo` names are legacy and unpopulated (bouncerverse#63); do not read them.
 
 ## Required Secrets (GitHub Actions)
 
 | Secret | Used By | Purpose |
 |--------|---------|---------|
 | `GITHUB_TOKEN` | All workflows | Release uploads (auto-provided) |
-| `WORKFLOW_PAT` | cricsheet-daily, cricinfo-daily | Cross-repo release uploads + repository_dispatch |
+| `WORKFLOW_PAT` | cricsheet-daily, cricinfo-daily, build-blog-data | Cross-repo release uploads + repository_dispatch; build-blog-data uses it as `GH_TOKEN` to download releases |
 | `CLOUDFLARE_R2_TOKEN` | build-blog-data | Cloudflare R2 API token |
 | `CLOUDFLARE_ACCOUNT_ID` | build-blog-data | Cloudflare account ID |
 
