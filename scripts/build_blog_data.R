@@ -145,35 +145,44 @@ for (fmt in c("t20", "odi", "test")) {
 
   rm(ps); gc()
 
-  # Team skill
-  ts <- read_parquet(sprintf("source/%s_team_skill.parquet", fmt))
-  teams <- ts |>
-    group_by(batting_team_id) |>
-    slice_max(batting_team_balls, n = 1, with_ties = FALSE) |>
-    ungroup() |>
-    select(team = batting_team_id, batting_runs_skill = batting_team_runs_skill,
-           batting_wicket_skill = batting_team_wicket_skill,
-           bowling_runs_skill = bowling_team_runs_skill,
-           bowling_wicket_skill = bowling_team_wicket_skill,
-           balls = batting_team_balls) |>
-    arrange(desc(batting_runs_skill))
-  write_parquet(teams, sprintf("blog/%s-teams.parquet", fmt))
-  cat(sprintf("  %s teams: %d teams\n", fmt, nrow(teams)))
-  rm(ts); gc()
+  # Team & Venue skill: t20/odi/test-teams.parquet and t20/odi/test-venues.parquet
+  # are now owned by bouncer's v3/v4 R2 export pipeline (Team BOUNCER + causal
+  # Venue Profiles v3). Skip writing legacy team/venue tables unless explicitly
+  # requested via WRITE_LEGACY_TEAM_VENUE=1 so daily build-blog-data.yml runs
+  # never clobber the v3/v4 schemas on R2.
+  if (identical(Sys.getenv("WRITE_LEGACY_TEAM_VENUE", "0"), "1")) {
+    # Team skill
+    ts <- read_parquet(sprintf("source/%s_team_skill.parquet", fmt))
+    teams <- ts |>
+      group_by(batting_team_id) |>
+      slice_max(batting_team_balls, n = 1, with_ties = FALSE) |>
+      ungroup() |>
+      select(team = batting_team_id, batting_runs_skill = batting_team_runs_skill,
+             batting_wicket_skill = batting_team_wicket_skill,
+             bowling_runs_skill = bowling_team_runs_skill,
+             bowling_wicket_skill = bowling_team_wicket_skill,
+             balls = batting_team_balls) |>
+      arrange(desc(batting_runs_skill))
+    write_parquet(teams, sprintf("blog/%s-teams.parquet", fmt))
+    cat(sprintf("  %s teams: %d teams\n", fmt, nrow(teams)))
+    rm(ts); gc()
 
-  # Venue skill
-  vs <- read_parquet(sprintf("source/%s_venue_skill.parquet", fmt))
-  venues <- vs |>
-    group_by(venue) |>
-    slice_max(venue_balls, n = 1, with_ties = FALSE) |>
-    ungroup() |>
-    select(venue, run_rate = venue_run_rate, wicket_rate = venue_wicket_rate,
-           boundary_rate = venue_boundary_rate, dot_rate = venue_dot_rate,
-           balls = venue_balls) |>
-    arrange(desc(run_rate))
-  write_parquet(venues, sprintf("blog/%s-venues.parquet", fmt))
-  cat(sprintf("  %s venues: %d venues\n", fmt, nrow(venues)))
-  rm(vs); gc()
+    # Venue skill
+    vs <- read_parquet(sprintf("source/%s_venue_skill.parquet", fmt))
+    venues <- vs |>
+      group_by(venue) |>
+      slice_max(venue_balls, n = 1, with_ties = FALSE) |>
+      ungroup() |>
+      select(venue, run_rate = venue_run_rate, wicket_rate = venue_wicket_rate,
+             boundary_rate = venue_boundary_rate, dot_rate = venue_dot_rate,
+             balls = venue_balls) |>
+      arrange(desc(run_rate))
+    write_parquet(venues, sprintf("blog/%s-venues.parquet", fmt))
+    cat(sprintf("  %s venues: %d venues\n", fmt, nrow(venues)))
+    rm(vs); gc()
+  } else {
+    cat(sprintf("  %s teams/venues: skipped legacy overwrite (owned by bouncer v3/v4 pipeline)\n", fmt))
+  }
 }
 
 # Build balls parquets (ball-by-ball data for match pages)
@@ -431,9 +440,13 @@ if (file.exists(rating_v2_path)) {
     cat(sprintf("  values v2:  %d/%d rows flagged provisional (%d in a top 20)\n",
                 sum(vv$provisional), nrow(vv),
                 sum(vv$provisional & vv$rank <= 20)))
-    write_parquet(vv, "blog/player-values-v2.parquet")
-    cat(sprintf("  values v2:  %d rows across %d buckets\n",
-                nrow(vv), dplyr::n_distinct(vv$bucket)))
+    if (identical(Sys.getenv("WRITE_LEGACY_PLAYER_VALUES_V2", "0"), "1")) {
+      write_parquet(vv, "blog/player-values-v2.parquet")
+      cat(sprintf("  values v2:  %d rows across %d buckets\n",
+                  nrow(vv), dplyr::n_distinct(vv$bucket)))
+    } else {
+      cat("  values v2:  skipped legacy overwrite (WPA-patched copy owned by bouncer v3/v4 pipeline)\n")
+    }
   } else {
     cat("  values v2:  absent, skipping (ratings still published)\n")
   }
@@ -617,9 +630,13 @@ if (file.exists(history_path)) {
                        paste(latest$bucket[stale], latest$role[stale], latest$last[stale], collapse = ", "))
   stopifnot(nrow(top10) > 0L,
             dplyr::n_distinct(top10$bucket, top10$role) == nrow(latest))
-  write_parquet(top10, "blog/player-rating-top10-history.parquet")
-  cat(sprintf("  rating history: top10 file %d rows across %d bucket-roles\n",
-              nrow(top10), dplyr::n_distinct(top10$bucket, top10$role)))
+  if (identical(Sys.getenv("WRITE_LEGACY_TOP10_HISTORY", "0"), "1")) {
+    write_parquet(top10, "blog/player-rating-top10-history.parquet")
+    cat(sprintf("  rating history: top10 file %d rows across %d bucket-roles\n",
+                nrow(top10), dplyr::n_distinct(top10$bucket, top10$role)))
+  } else {
+    cat("  rating history: skipped legacy player-rating-top10-history.parquet overwrite (owned by bouncer v4 pipeline)\n")
+  }
 } else {
   # Absent means its download step (continue-on-error) failed: nothing is
   # written, so the copies already on R2 stay up and the other blog tables
