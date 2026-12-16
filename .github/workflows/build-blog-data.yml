@@ -120,6 +120,11 @@ jobs:
           else
             echo "::warning::predictions.parquet not available yet"
           fi
+          if gh release download predictions-latest -p "t20_props_predictions.parquet" -D blog/; then
+            echo "Downloaded t20_props_predictions.parquet"
+          else
+            echo "::warning::t20_props_predictions.parquet not available yet"
+          fi
 
       - name: Aggregate
         run: Rscript scripts/build_blog_data.R
