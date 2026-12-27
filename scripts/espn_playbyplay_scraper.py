@@ -283,6 +283,8 @@ def flatten_match_balls(match_id: str, innings_balls: dict[int, dict]) -> list[d
             ns_ath = ns.get("athlete") or {}
             dis = b.get("dismissal") or {}
             dis_bat = (dis.get("batsman") or {}).get("athlete") or {}
+            dis_fld = dis.get("fielder") or {}
+            dis_fld_ath = dis_fld.get("athlete") or {}
             pt = (b.get("playType") or {}).get("description") or ""
             bat_team = b.get("team") or {}
             bwl_team = bwl.get("team") or {}
@@ -336,6 +338,9 @@ def flatten_match_balls(match_id: str, innings_balls: dict[int, dict]) -> list[d
                 "dismissal_type": (dis.get("type") or None) if is_wkt else None,
                 "dismissal_text": (dis.get("text") or None) if is_wkt else None,
                 "out_player_id": str(dis_bat.get("id")) if (is_wkt and dis_bat.get("id") is not None) else None,
+                "fielder_player_id": str(dis_fld_ath.get("id")) if (is_wkt and dis_fld_ath.get("id") is not None) else None,
+                "fielder_name": (dis_fld_ath.get("fullName") or dis_fld_ath.get("name")) if is_wkt else None,
+                "fielder_is_keeper": bool(dis_fld.get("isKeeper")) if is_wkt else False,
                 "total_innings_runs": curr_runs,
                 "total_innings_wickets": int(inn.get("wickets") or 0),
                 "play_type": pt,
@@ -403,7 +408,7 @@ def combine_format(fg: str, output_dir: Path, merge_bundle: Path | None = None):
         print(f"No files to combine in {in_dir}")
         return
 
-    combined = pa.concat_tables(tables, promote_options="default")
+    combined = pa.concat_tables(tables, promote_options="permissive")
     # Deduplicate by (match_id, id) using DuckDB in-memory (fast & low RAM)
     import duckdb
     con = duckdb.connect()

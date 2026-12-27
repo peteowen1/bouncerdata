@@ -1,0 +1,189 @@
+# Parallel Tier-2 Cricinfo Hawkeye Enrichment Backfill
+#
+# Runs our upgraded Playwright + ad-blocker + fast in-browser API scraper
+# (scripts/cricinfo_scraper.py) across parallel ubuntu-latest runners (each with
+# its own Azure IP) to enrich priority TV series (IPL, BBL, WBBL, PSL, SA20,
+# CPL, Hundred, WPL, MLC, ILT20, World Cups, Ashes, BGT, WTC) with Hawkeye
+# coordinates (wagon_x, wagon_y, pitch_line, pitch_length, shot_type,
+# shot_control, win_probability).
+#
+# Publishes ONLY merged combined bundles to the `cricinfo` release (no per-match
+# asset bloat, respecting GitHub's 1000-asset release cap).
+
+name: Cricinfo Hawkeye Backfill
+
+on:
+  workflow_dispatch:
+    inputs:
+      series_ids:
+        description: 'Comma-separated Cricinfo series IDs to backfill'
+        required: true
+        type: string
+      format:
+        description: 'Target format bucket (t20i, odi, test)'
+        required: true
+        default: 't20i'
+        type: choice
+        options:
+          - t20i
+          - odi
+          - test
+      shards:
+        description: 'Number of parallel shards (1-10)'
+        required: true
+        default: '5'
+        type: choice
+        options:
+          - '1'
+          - '3'
+          - '5'
+          - '10'
+      max_matches:
+        description: 'Max matches per series'
+        required: false
+        default: '80'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-cricinfo
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      shard_list: ${{ steps.plan.outputs.shard_list }}
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - id: plan
+        run: |
+          python - <<'PY'
+          import json, os
+          sids = [s.strip() for s in "${{ inputs.series_ids }}".split(",") if s.strip()]
+          n = min(int("${{ inputs.shards }}"), max(1, len(sids)))
+          buckets = [[] for _ in range(n)]
+          for i, sid in enumerate(sids):
+              buckets[i % n].append(sid)
+          shards = [{"idx": i + 1, "series": ",".join(b)} for i, b in enumerate(buckets) if b]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"shard_list={json.dumps(shards)}\n")
+          print(f"Planned {len(shards)} Hawkeye shards across {len(sids)} series")
+          PY
+
+  scrape:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.shard_list) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-cricinfo-${{ hashFiles('scripts/requirements-cricinfo.txt') }}
+          restore-keys: ${{ runner.os }}-pip-cricinfo-
+      - run: |
+          pip install -r scripts/requirements-cricinfo.txt
+          playwright install chromium --with-deps
+          sudo apt-get update && sudo apt-get install -y xvfb
+      - name: Download existing combined bundles so already-scraped matches are skipped
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p cricinfo/combined
+          for fg in t20i_male t20i_female odi_male odi_female test_male test_female; do
+            mkdir -p "cricinfo/$fg"
+            gh release download cricinfo -p "cricinfo_balls_${fg}.parquet" -D cricinfo/combined || true
+          done
+      - name: Scrape Hawkeye shard ${{ matrix.idx }} (${{ matrix.series }})
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
+            python scripts/cricinfo_scraper.py \
+              --series-ids "${{ matrix.series }}" \
+              --format "${{ inputs.format }}" \
+              --max-matches "${{ inputs.max_matches }}" \
+              --headed
+      - name: Upload shard parquets
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hawkeye-shard-${{ matrix.idx }}
+          path: |
+            cricinfo/*_male/*.parquet
+            cricinfo/*_female/*.parquet
+          retention-days: 2
+          if-no-files-found: ignore
+
+  publish:
+    needs: scrape
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: pip install pyarrow pandas duckdb
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hawkeye-shard-*
+          path: shard_downloads
+      - name: Restore existing bundles, merge, verify shrink guard, and upload bundles ONLY
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p cricinfo/combined
+          for fg in t20i_male t20i_female odi_male odi_female test_male test_female; do
+            mkdir -p "cricinfo/$fg"
+            for tbl in balls innings match; do
+              gh release download cricinfo -p "cricinfo_${tbl}_${fg}.parquet" -D cricinfo/combined || true
+            done
+          done
+          # Copy shard parquets into cricinfo/{fg}/
+          for d in shard_downloads/hawkeye-shard-*/cricinfo/*; do
+            [ -d "$d" ] || continue
+            fg=$(basename "$d")
+            mkdir -p "cricinfo/$fg"
+            cp "$d"/*.parquet "cricinfo/$fg/" 2>/dev/null || true
+          done
+          # Record pre-merge row counts for shrink guard
+          python - <<'PY'
+          import pyarrow.parquet as pq, pathlib, json
+          prev = {}
+          for p in pathlib.Path("cricinfo/combined").glob("cricinfo_*.parquet"):
+              prev[p.name] = pq.read_metadata(p).num_rows
+          pathlib.Path("/tmp/prev_rows.json").write_text(json.dumps(prev))
+          PY
+          python scripts/combine_cricinfo_parquets.py --cricinfo-dir cricinfo --merge
+          python - <<'PY'
+          import pyarrow.parquet as pq, pathlib, json, sys
+          prev = json.loads(pathlib.Path("/tmp/prev_rows.json").read_text())
+          for name, old_n in prev.items():
+              p = pathlib.Path("cricinfo/combined") / name
+              new_n = pq.read_metadata(p).num_rows if p.exists() else 0
+              if new_n < old_n:
+                  print(f"SHRINK GUARD TRIPPED on {name}: {new_n} < {old_n}")
+                  sys.exit(1)
+              elif new_n > old_n:
+                  print(f"GROWN {name}: {old_n:,} -> {new_n:,} (+{new_n - old_n:,})")
+          PY
+          for p in cricinfo/combined/cricinfo_*.parquet; do
+            [ -f "$p" ] && gh release upload cricinfo "$p" --clobber
+          done
