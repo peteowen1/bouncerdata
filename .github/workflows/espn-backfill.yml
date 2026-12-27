@@ -29,7 +29,7 @@ on:
         default: '1999-2026'
         type: string
       shards:
-        description: 'Number of parallel shards (1-15)'
+        description: 'Number of parallel shards (5-20)'
         required: true
         default: '10'
         type: choice
@@ -37,6 +37,7 @@ on:
           - '5'
           - '10'
           - '15'
+          - '20'
       max_matches_per_shard:
         description: 'Cap matches per shard (0 = unlimited)'
         required: false
@@ -119,7 +120,7 @@ jobs:
   scrape:
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -147,11 +148,15 @@ jobs:
       - name: Scrape shard ${{ matrix.shard }}/${{ inputs.shards }}
         run: |
           FMT="${{ inputs.format }}"
+          # Tests use 4 innings threads/match -> match-workers=1 keeps Azure IP concurrency gentle (4 threads/runner)
+          MW=2
+          if [[ "$FMT" == test_* ]]; then MW=1; fi
           ARGS=(
             --format "$FMT"
             --years "${{ inputs.years }}"
             --shard "${{ matrix.shard }}/${{ inputs.shards }}"
-            --match-workers 2
+            --match-workers "$MW"
+            --max-minutes 200
           )
           if [ -f "espn_playbyplay/combined/espn_balls_${FMT}.parquet" ]; then
             ARGS+=(--skip-from-bundle "espn_playbyplay/combined/espn_balls_${FMT}.parquet")
@@ -165,6 +170,7 @@ jobs:
           python scripts/espn_playbyplay_scraper.py "${ARGS[@]}"
 
       - name: Upload shard output
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: espn-shard-${{ inputs.format }}-${{ matrix.shard }}
