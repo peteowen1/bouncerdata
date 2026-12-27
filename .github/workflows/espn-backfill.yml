@@ -23,6 +23,12 @@ on:
           - test_female
           - odi_female
           - t20i_female
+          - t20_club_male
+          - t20_club_female
+          - od_club_male
+          - od_club_female
+          - fc_male
+          - fc_female
       years:
         description: 'Year range (e.g. 1999-2026, or 1999-2006)'
         required: true
@@ -148,9 +154,9 @@ jobs:
       - name: Scrape shard ${{ matrix.shard }}/${{ inputs.shards }}
         run: |
           FMT="${{ inputs.format }}"
-          # Tests use 4 innings threads/match -> match-workers=1 keeps Azure IP concurrency gentle (4 threads/runner)
+          # 4-innings formats (Test + First-Class) use 4 innings threads/match -> match-workers=1 keeps Azure IP gentle
           MW=2
-          if [[ "$FMT" == test_* ]]; then MW=1; fi
+          if [[ "$FMT" == test_* || "$FMT" == fc_* ]]; then MW=1; fi
           ARGS=(
             --format "$FMT"
             --years "${{ inputs.years }}"

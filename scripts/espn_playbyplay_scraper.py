@@ -75,14 +75,20 @@ HDRS_HTML = {
     "Connection": "close",
 }
 
-# Statsguru class IDs + max innings per format
+# Statsguru class IDs + max innings per format (class_id=None for club/domestic buckets fed via pre-built catalog)
 FORMAT_CONFIG = {
-    "test_male":    {"class_id": 1,  "format": "TEST", "gender": "male",   "max_innings": 4, "default_start": 1999},
-    "odi_male":     {"class_id": 2,  "format": "ODI",  "gender": "male",   "max_innings": 2, "default_start": 1999},
-    "t20i_male":    {"class_id": 3,  "format": "T20I", "gender": "male",   "max_innings": 2, "default_start": 2005},
-    "test_female":  {"class_id": 8,  "format": "TEST", "gender": "female", "max_innings": 4, "default_start": 1999},
-    "odi_female":   {"class_id": 9,  "format": "ODI",  "gender": "female", "max_innings": 2, "default_start": 1999},
-    "t20i_female":  {"class_id": 10, "format": "T20I", "gender": "female", "max_innings": 2, "default_start": 2004},
+    "test_male":       {"class_id": 1,    "format": "TEST", "gender": "male",   "max_innings": 4, "default_start": 1999},
+    "odi_male":        {"class_id": 2,    "format": "ODI",  "gender": "male",   "max_innings": 2, "default_start": 1999},
+    "t20i_male":       {"class_id": 3,    "format": "T20I", "gender": "male",   "max_innings": 2, "default_start": 2005},
+    "test_female":     {"class_id": 8,    "format": "TEST", "gender": "female", "max_innings": 4, "default_start": 1999},
+    "odi_female":      {"class_id": 9,    "format": "ODI",  "gender": "female", "max_innings": 2, "default_start": 1999},
+    "t20i_female":     {"class_id": 10,   "format": "T20I", "gender": "female", "max_innings": 2, "default_start": 2004},
+    "t20_club_male":   {"class_id": None, "format": "T20",  "gender": "male",   "max_innings": 2, "default_start": 2003},
+    "t20_club_female": {"class_id": None, "format": "T20",  "gender": "female", "max_innings": 2, "default_start": 2004},
+    "od_club_male":    {"class_id": None, "format": "ODM",  "gender": "male",   "max_innings": 2, "default_start": 1999},
+    "od_club_female":  {"class_id": None, "format": "ODM",  "gender": "female", "max_innings": 2, "default_start": 1999},
+    "fc_male":         {"class_id": None, "format": "MDM",  "gender": "male",   "max_innings": 4, "default_start": 1999},
+    "fc_female":       {"class_id": None, "format": "MDM",  "gender": "female", "max_innings": 4, "default_start": 1999},
 }
 
 
@@ -149,6 +155,16 @@ def build_catalog(fg: str, year_start: int, year_end: int, output_dir: Path) -> 
     cfg = FORMAT_CONFIG[fg]
     output_dir.mkdir(parents=True, exist_ok=True)
     cat_path = output_dir / f"catalog_{fg}.parquet"
+
+    if cfg["class_id"] is None:
+        if not cat_path.exists():
+            raise FileNotFoundError(
+                f"Club/domestic format '{fg}' requires a pre-built catalog at {cat_path} "
+                f"(or pass --from-id-list)."
+            )
+        rows = pq.read_table(cat_path).to_pylist()
+        print(f"Using pre-built club/domestic catalog: {cat_path} ({len(rows):,} matches)")
+        return rows
 
     existing = {}
     if cat_path.exists():
@@ -439,6 +455,7 @@ def main():
     ap.add_argument("--format", required=True, choices=list(FORMAT_CONFIG.keys()))
     ap.add_argument("--years", default=None, help="Year range e.g. 1999-2026")
     ap.add_argument("--match-ids", default=None, help="Comma-separated match IDs to scrape directly")
+    ap.add_argument("--from-id-list", default=None, help="Path to text/CSV/parquet file with match_id column (or 1 ID per line)")
     ap.add_argument("--output-dir", default=str(DEFAULT_OUTPUT))
     ap.add_argument("--duckdb", default=str(DEFAULT_DUCKDB))
     ap.add_argument("--catalog-only", action="store_true")
@@ -476,6 +493,23 @@ def main():
 
     if args.match_ids:
         target_ids = [m.strip() for m in args.match_ids.split(",") if m.strip()]
+    elif args.from_id_list:
+        p = Path(args.from_id_list)
+        if p.suffix.lower() == ".parquet":
+            cat_rows = pq.read_table(p).to_pylist()
+            target_ids = [
+                str(r["match_id"]) for r in cat_rows
+                if r.get("match_id") and (
+                    not args.years or r.get("year") is None or (y0 <= int(r["year"]) <= y1)
+                )
+            ]
+        else:
+            target_ids = [
+                line.strip().split(",")[0].strip()
+                for line in p.read_text(encoding="utf-8").splitlines()
+                if line.strip() and line.strip().split(",")[0].strip().isdigit()
+            ]
+        print(f"Loaded {len(target_ids):,} match IDs from {p}")
     else:
         cat_path = out_dir / f"catalog_{fg}.parquet"
         if args.catalog_only or args.refresh_catalog or not cat_path.exists():
@@ -487,7 +521,7 @@ def main():
 
         target_ids = [
             str(r["match_id"]) for r in cat_rows
-            if y0 <= int(r["year"]) <= y1
+            if r.get("year") is None or (y0 <= int(r["year"]) <= y1)
         ]
 
     if args.missing_cricsheet:
