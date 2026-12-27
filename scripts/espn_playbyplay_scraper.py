@@ -201,11 +201,16 @@ def fetch_page(mid: str, period: int, page: int, limit: int, max_att: int = 10):
 
 
 def scrape_innings(mid: str, period: int):
-    """Scrape 100% of balls for a single innings, verified against commentary.count."""
+    """Scrape 100% of balls for a single innings, verified against commentary.count.
+
+    Avoids `limit=25` explosion on 800-ball Test innings (which caused 40-page
+    retry storms under 20-runner concurrency). Uses `limit=500 -> 200 -> 100`,
+    and only falls back to `limit=50` on an individual stubborn page.
+    """
     reqs = 0
     c1 = None
     lim = 500
-    for try_lim, max_a in [(500, 4), (100, 10), (25, 10)]:
+    for try_lim, max_a in [(500, 4), (200, 6), (100, 10)]:
         c1, r = fetch_page(mid, period, 1, try_lim, max_att=max_a)
         reqs += r
         if c1 is not None:
@@ -221,15 +226,15 @@ def scrape_innings(mid: str, period: int):
         return period, by_id, expected, reqs
 
     for pg in range(2, pc + 1):
-        c, r = fetch_page(mid, period, pg, lim, max_att=8)
+        c, r = fetch_page(mid, period, pg, lim, max_att=10)
         reqs += r
         if c is not None:
             for b in c.get("items", []):
                 if b.get("id") is not None:
                     by_id[str(b["id"])] = b
         else:
-            # Split failed page into smaller sub-pages (100 -> 25)
-            sub_lim = 100 if lim > 100 else 25
+            # Split failed page once to 100 (or 50 if already 100), never 25
+            sub_lim = 100 if lim > 100 else 50
             ratio = max(1, lim // sub_lim)
             for spg in range((pg - 1) * ratio + 1, pg * ratio + 1):
                 cs, rs = fetch_page(mid, period, spg, sub_lim, max_att=10)
@@ -238,15 +243,6 @@ def scrape_innings(mid: str, period: int):
                     for b in cs.get("items", []):
                         if b.get("id") is not None:
                             by_id[str(b["id"])] = b
-                elif sub_lim > 25:
-                    sub2_ratio = sub_lim // 25
-                    for s2pg in range((spg - 1) * sub2_ratio + 1, spg * sub2_ratio + 1):
-                        cs2, rs2 = fetch_page(mid, period, s2pg, 25, max_att=10)
-                        reqs += rs2
-                        if cs2 is not None:
-                            for b in cs2.get("items", []):
-                                if b.get("id") is not None:
-                                    by_id[str(b["id"])] = b
 
     return period, by_id, expected, reqs
 
@@ -454,6 +450,7 @@ def main():
     ap.add_argument("--match-workers", type=int, default=2, help="Concurrent matches (default 2 -> 8 HTTP threads for Tests)")
     ap.add_argument("--shard", default=None, help="Shard K/N (1-indexed), e.g. 1/10 for parallel GHA matrix")
     ap.add_argument("--max-matches", type=int, default=0, help="Cap matches scraped in this run (0 = unlimited)")
+    ap.add_argument("--max-minutes", type=float, default=0.0, help="Soft wall-clock budget in minutes (0 = unlimited; exits cleanly so CI uploads partial progress)")
     ap.add_argument("--force", action="store_true", help="Re-scrape matches already on disk or in no_balls list")
     args = ap.parse_args()
 
@@ -538,37 +535,47 @@ def main():
 
     err_path = out_dir / f"scrape_errors_{fg}.csv"
     t_start = time.time()
+    deadline = (t_start + args.max_minutes * 60.0) if args.max_minutes > 0 else None
     n_ok = n_zero = n_err = tot_balls = 0
 
-    print(f"Scraping {len(target_ids):,} {fg} matches (match_workers={args.match_workers}, max_innings={cfg['max_innings']})...")
+    print(f"Scraping {len(target_ids):,} {fg} matches (match_workers={args.match_workers}, max_innings={cfg['max_innings']}, max_minutes={args.max_minutes})...")
     with ThreadPoolExecutor(max_workers=args.match_workers) as ex:
-        for i, res in enumerate(ex.map(lambda m: scrape_match(m, cfg["max_innings"]), target_ids), 1):
-            mid = res["match_id"]
-            if res["incomplete"]:
-                n_err += 1
-                print(f"  [{i}/{len(target_ids)}] {mid}: INCOMPLETE {res['incomplete']} ({res['got']}/{res['expected']}, {res['elapsed']:.1f}s) -- NOT saved")
-                write_hdr = not err_path.exists()
-                with open(err_path, "a", newline="", encoding="utf-8") as f:
-                    w = csv.writer(f)
-                    if write_hdr:
-                        w.writerow(["timestamp", "match_id", "got", "expected", "incomplete"])
-                    w.writerow([datetime.now(timezone.utc).isoformat(), mid, res["got"], res["expected"], ";".join(res["incomplete"])])
-            elif res["got"] == 0:
-                n_zero += 1
-                with open(no_balls_path, "a", encoding="utf-8") as f:
-                    f.write(f"{mid}\n")
-                print(f"  [{i}/{len(target_ids)}] {mid}: 0 balls (no commentary on ESPN, {res['elapsed']:.1f}s)")
-            else:
-                flat = flatten_match_balls(mid, res["innings_balls"])
-                tbl = pa.Table.from_pylist(flat)
-                out_p = fmt_dir / f"{mid}_balls.parquet"
-                tmp_p = out_p.with_suffix(".parquet.tmp")
-                pq.write_table(tbl, tmp_p, compression="zstd")
-                tmp_p.replace(out_p)
-                n_ok += 1
-                tot_balls += len(flat)
-                rate = i / max(time.time() - t_start, 0.1) * 3600
-                print(f"  [{i}/{len(target_ids)}] {mid}: {len(flat):>4} balls (100% exact, {res['reqs']} reqs, {res['elapsed']:.1f}s) | rate={rate:.0f}/hr")
+        # Submit in small batches so --max-minutes stops cleanly without losing completed work
+        batch_size = max(args.match_workers * 2, 4)
+        idx = 0
+        for b_start in range(0, len(target_ids), batch_size):
+            if deadline and time.time() >= deadline:
+                print(f"\nSoft time budget ({args.max_minutes:.0f}m) reached after {idx}/{len(target_ids)} matches -- exiting cleanly so progress uploads.")
+                break
+            batch = target_ids[b_start : b_start + batch_size]
+            for res in ex.map(lambda m: scrape_match(m, cfg["max_innings"]), batch):
+                idx += 1
+                mid = res["match_id"]
+                if res["incomplete"]:
+                    n_err += 1
+                    print(f"  [{idx}/{len(target_ids)}] {mid}: INCOMPLETE {res['incomplete']} ({res['got']}/{res['expected']}, {res['elapsed']:.1f}s) -- NOT saved")
+                    write_hdr = not err_path.exists()
+                    with open(err_path, "a", newline="", encoding="utf-8") as f:
+                        w = csv.writer(f)
+                        if write_hdr:
+                            w.writerow(["timestamp", "match_id", "got", "expected", "incomplete"])
+                        w.writerow([datetime.now(timezone.utc).isoformat(), mid, res["got"], res["expected"], ";".join(res["incomplete"])])
+                elif res["got"] == 0:
+                    n_zero += 1
+                    with open(no_balls_path, "a", encoding="utf-8") as f:
+                        f.write(f"{mid}\n")
+                    print(f"  [{idx}/{len(target_ids)}] {mid}: 0 balls (no commentary on ESPN, {res['elapsed']:.1f}s)")
+                else:
+                    flat = flatten_match_balls(mid, res["innings_balls"])
+                    tbl = pa.Table.from_pylist(flat)
+                    out_p = fmt_dir / f"{mid}_balls.parquet"
+                    tmp_p = out_p.with_suffix(".parquet.tmp")
+                    pq.write_table(tbl, tmp_p, compression="zstd")
+                    tmp_p.replace(out_p)
+                    n_ok += 1
+                    tot_balls += len(flat)
+                    rate = idx / max(time.time() - t_start, 0.1) * 3600
+                    print(f"  [{idx}/{len(target_ids)}] {mid}: {len(flat):>4} balls (100% exact, {res['reqs']} reqs, {res['elapsed']:.1f}s) | rate={rate:.0f}/hr")
 
     wall = time.time() - t_start
     print(f"\nDONE in {wall:.1f}s | saved={n_ok} ({tot_balls:,} balls) | zero_ball={n_zero} | incomplete={n_err}")
