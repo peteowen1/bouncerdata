@@ -1,0 +1,140 @@
+# Parallel Akamai-Free ESPN Match Summary, Squads & Players Backfill
+#
+# Fetches rich match metadata (venue, city, country, toss, result, officials,
+# POTM) and full 22-player Playing XIs + batting/bowling styles for every
+# finished match in cricinfo/fixtures.parquet using ESPN's public summary API
+# (~6,000 matches/hr/shard -> 45,000 matches in ~10-15 min across 10 shards).
+
+name: ESPN Summary & Squads Backfill
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: 'Number of parallel shards (5-15)'
+        required: true
+        default: '10'
+        type: choice
+        options:
+          - '5'
+          - '10'
+          - '15'
+      days:
+        description: 'Only last N days (0 = all finished fixtures)'
+        required: false
+        default: '0'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: espn-summary-backfill
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      shard_list: ${{ steps.shards.outputs.shard_list }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - id: shards
+        run: |
+          N="${{ inputs.shards }}"
+          JSON=$(python -c "import json; print(json.dumps(list(range(1, int('$N') + 1))))")
+          echo "shard_list=$JSON" >> "$GITHUB_OUTPUT"
+
+  scrape:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.prepare.outputs.shard_list) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: pip install requests pyarrow duckdb
+      - name: Download fixtures and existing espn_matches bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p cricinfo espn_playbyplay/combined
+          gh release download cricinfo -p "fixtures.parquet" -D cricinfo
+          gh release download espn-playbyplay -p "espn_matches.parquet" -D espn_playbyplay/combined || true
+      - name: Scrape summary shard ${{ matrix.shard }}/${{ inputs.shards }}
+        run: |
+          SKIP_ARG=""
+          if [ -f "espn_playbyplay/combined/espn_matches.parquet" ]; then
+            SKIP_ARG="--skip-from-bundle espn_playbyplay/combined/espn_matches.parquet"
+          fi
+          python scripts/espn_summary_scraper.py \
+            --from-fixtures cricinfo/fixtures.parquet \
+            --days "${{ inputs.days }}" \
+            $SKIP_ARG \
+            --shard "${{ matrix.shard }}/${{ inputs.shards }}" \
+            --workers 8 \
+            --max-minutes 100 \
+            --output-dir espn_playbyplay/summary
+      - name: Upload shard output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: espn-summary-shard-${{ matrix.shard }}
+          path: espn_playbyplay/summary/*.parquet
+          retention-days: 2
+          if-no-files-found: ignore
+
+  publish:
+    needs: scrape
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: pip install pyarrow duckdb
+      - name: Download shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: espn-summary-shard-*
+          path: shard_downloads
+      - name: Restore existing combined summary bundles
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p espn_playbyplay/summary espn_playbyplay/combined
+          find shard_downloads -type f -name '*.parquet' -exec cp {} espn_playbyplay/summary/ \; || true
+          for stem in espn_matches espn_squads espn_players; do
+            gh release download espn-playbyplay -p "${stem}.parquet" -D espn_playbyplay/combined || true
+          done
+      - name: Combine, deduplicate, and upload to espn-playbyplay release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/espn_summary_scraper.py \
+            --combine-only \
+            --output-dir espn_playbyplay/summary \
+            --merge-dir espn_playbyplay/combined
+          for stem in espn_matches espn_squads espn_players; do
+            f="espn_playbyplay/combined/${stem}.parquet"
+            if [ -f "$f" ]; then
+              gh release upload espn-playbyplay "$f" --clobber
+            fi
+          done
