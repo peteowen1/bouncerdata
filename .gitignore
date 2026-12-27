@@ -19,6 +19,7 @@ backup_*/
 # Scraped data
 fox_cricket/
 cricinfo/
+espn_playbyplay/
 
 # Raw JSON data (can be re-downloaded from Cricsheet)
 json_files/

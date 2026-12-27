@@ -1,0 +1,253 @@
+# Parallel ESPN Play-by-Play Backfill (1999-present, Akamai-free)
+#
+# Scrapes complete ball-by-ball commentary from ESPN's public site API
+# (site.api.espn.com <-> site.web.api.espn.com, Connection: close) across
+# parallel ubuntu-latest shards (each with an independent Azure IP) and
+# publishes deduplicated format bundles to the dedicated `espn-playbyplay`
+# GitHub Release (keeping the `cricinfo` Hawkeye release well under 1000 assets).
+
+name: ESPN Play-by-Play Backfill
+
+on:
+  workflow_dispatch:
+    inputs:
+      format:
+        description: 'Format_gender to scrape'
+        required: true
+        default: 'test_male'
+        type: choice
+        options:
+          - test_male
+          - odi_male
+          - t20i_male
+          - test_female
+          - odi_female
+          - t20i_female
+      years:
+        description: 'Year range (e.g. 1999-2026, or 1999-2006)'
+        required: true
+        default: '1999-2026'
+        type: string
+      shards:
+        description: 'Number of parallel shards (1-15)'
+        required: true
+        default: '10'
+        type: choice
+        options:
+          - '5'
+          - '10'
+          - '15'
+      max_matches_per_shard:
+        description: 'Cap matches per shard (0 = unlimited)'
+        required: false
+        default: '0'
+        type: string
+      force:
+        description: 'Re-scrape matches already in bundle / no_balls list'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: espn-backfill-${{ inputs.format }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      shard_list: ${{ steps.shards.outputs.shard_list }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install lightweight dependencies
+        run: pip install requests pyarrow duckdb
+
+      - name: Compute shard matrix
+        id: shards
+        run: |
+          N="${{ inputs.shards }}"
+          JSON=$(python -c "import json; print(json.dumps(list(range(1, int('$N') + 1))))")
+          echo "shard_list=$JSON" >> "$GITHUB_OUTPUT"
+          echo "Matrix shards: $JSON"
+
+      - name: Restore existing release assets (if any)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p espn_playbyplay/combined
+          FMT="${{ inputs.format }}"
+          if gh release view espn-playbyplay >/dev/null 2>&1; then
+            gh release download espn-playbyplay -p "espn_balls_${FMT}.parquet" -D espn_playbyplay/combined || true
+            gh release download espn-playbyplay -p "no_balls_${FMT}.txt" -D espn_playbyplay || true
+            gh release download espn-playbyplay -p "catalog_${FMT}.parquet" -D espn_playbyplay || true
+          else
+            echo "No existing espn-playbyplay release yet -- starting fresh"
+          fi
+          ls -lh espn_playbyplay/ espn_playbyplay/combined/ || true
+
+      - name: Build/refresh Statsguru match catalog
+        run: |
+          python scripts/espn_playbyplay_scraper.py \
+            --format "${{ inputs.format }}" \
+            --years "${{ inputs.years }}" \
+            --catalog-only --refresh-catalog
+
+      - name: Upload prepare state for shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: espn-prep-${{ inputs.format }}
+          path: |
+            espn_playbyplay/catalog_${{ inputs.format }}.parquet
+            espn_playbyplay/no_balls_${{ inputs.format }}.txt
+            espn_playbyplay/combined/espn_balls_${{ inputs.format }}.parquet
+          if-no-files-found: ignore
+          retention-days: 3
+
+  scrape:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.prepare.outputs.shard_list) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install lightweight dependencies
+        run: pip install requests pyarrow duckdb
+
+      - name: Download prepare state
+        uses: actions/download-artifact@v4
+        with:
+          name: espn-prep-${{ inputs.format }}
+          path: espn_playbyplay
+
+      - name: Scrape shard ${{ matrix.shard }}/${{ inputs.shards }}
+        run: |
+          FMT="${{ inputs.format }}"
+          ARGS=(
+            --format "$FMT"
+            --years "${{ inputs.years }}"
+            --shard "${{ matrix.shard }}/${{ inputs.shards }}"
+            --match-workers 2
+          )
+          if [ -f "espn_playbyplay/combined/espn_balls_${FMT}.parquet" ]; then
+            ARGS+=(--skip-from-bundle "espn_playbyplay/combined/espn_balls_${FMT}.parquet")
+          fi
+          if [ "${{ inputs.max_matches_per_shard }}" != "0" ] && [ -n "${{ inputs.max_matches_per_shard }}" ]; then
+            ARGS+=(--max-matches "${{ inputs.max_matches_per_shard }}")
+          fi
+          if [ "${{ inputs.force }}" = "true" ]; then
+            ARGS+=(--force)
+          fi
+          python scripts/espn_playbyplay_scraper.py "${ARGS[@]}"
+
+      - name: Upload shard output
+        uses: actions/upload-artifact@v4
+        with:
+          name: espn-shard-${{ inputs.format }}-${{ matrix.shard }}
+          path: |
+            espn_playbyplay/${{ inputs.format }}/*_balls.parquet
+            espn_playbyplay/no_balls_${{ inputs.format }}.txt
+            espn_playbyplay/scrape_errors_${{ inputs.format }}.csv
+          if-no-files-found: ignore
+          retention-days: 3
+
+  publish:
+    needs: [prepare, scrape]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install lightweight dependencies
+        run: pip install requests pyarrow duckdb
+
+      - name: Download prepare state + all shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/espn_artifacts
+
+      - name: Stage files and merge into combined bundle
+        run: |
+          FMT="${{ inputs.format }}"
+          mkdir -p "espn_playbyplay/${FMT}" espn_playbyplay/combined
+
+          # Restore prep files (use find so upload-artifact prefix stripping never breaks paths)
+          PREP_DIR="/tmp/espn_artifacts/espn-prep-${FMT}"
+          if [ -d "$PREP_DIR" ]; then
+            find "$PREP_DIR" -name "catalog_${FMT}.parquet" -exec cp {} "espn_playbyplay/" \;
+            find "$PREP_DIR" -name "espn_balls_${FMT}.parquet" -exec cp {} "espn_playbyplay/combined/prev_bundle.parquet" \;
+            find "$PREP_DIR" -name "no_balls_${FMT}.txt" -exec cat {} + >> "espn_playbyplay/no_balls_${FMT}.txt" 2>/dev/null || true
+          fi
+
+          # Collect all shard parquets + merge no_balls lists
+          touch "espn_playbyplay/no_balls_${FMT}.txt"
+          for d in /tmp/espn_artifacts/espn-shard-${FMT}-*; do
+            [ -d "$d" ] || continue
+            find "$d" -name "*_balls.parquet" -exec cp {} "espn_playbyplay/${FMT}/" \;
+            find "$d" -name "no_balls_${FMT}.txt" -exec cat {} + >> "espn_playbyplay/no_balls_${FMT}.txt" 2>/dev/null || true
+            find "$d" -name "scrape_errors_${FMT}.csv" -exec cat {} + >> "espn_playbyplay/scrape_errors_${FMT}.csv" 2>/dev/null || true
+          done
+          sort -u -o "espn_playbyplay/no_balls_${FMT}.txt" "espn_playbyplay/no_balls_${FMT}.txt"
+
+          echo "New per-match parquets collected: $(ls espn_playbyplay/${FMT}/*_balls.parquet 2>/dev/null | wc -l)"
+          echo "Total zero-ball match IDs tracked: $(wc -l < espn_playbyplay/no_balls_${FMT}.txt)"
+
+          MERGE_ARGS=(--format "$FMT" --combine-only)
+          if [ -f "espn_playbyplay/combined/prev_bundle.parquet" ]; then
+            MERGE_ARGS+=(--merge-bundle "espn_playbyplay/combined/prev_bundle.parquet")
+          fi
+          python scripts/espn_playbyplay_scraper.py "${MERGE_ARGS[@]}"
+
+      - name: Upload bundle + catalog to espn-playbyplay release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          FMT="${{ inputs.format }}"
+          if ! gh release view espn-playbyplay >/dev/null 2>&1; then
+            gh release create espn-playbyplay \
+              --title "ESPN Play-by-Play Backfill (1999-present)" \
+              --notes "Complete Akamai-free ball-by-ball commentary bundles scraped via site.api.espn.com + Statsguru catalogs." \
+              --target dev
+          fi
+          UPLOAD_FILES=()
+          [ -f "espn_playbyplay/combined/espn_balls_${FMT}.parquet" ] && UPLOAD_FILES+=("espn_playbyplay/combined/espn_balls_${FMT}.parquet")
+          [ -f "espn_playbyplay/catalog_${FMT}.parquet" ] && UPLOAD_FILES+=("espn_playbyplay/catalog_${FMT}.parquet")
+          [ -f "espn_playbyplay/no_balls_${FMT}.txt" ] && UPLOAD_FILES+=("espn_playbyplay/no_balls_${FMT}.txt")
+          if [ "${#UPLOAD_FILES[@]}" -gt 0 ]; then
+            gh release upload espn-playbyplay "${UPLOAD_FILES[@]}" --clobber
+          fi
+          echo "### ESPN Play-by-Play Backfill (${FMT}, ${{ inputs.years }})" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh "${UPLOAD_FILES[@]}" >> "$GITHUB_STEP_SUMMARY"

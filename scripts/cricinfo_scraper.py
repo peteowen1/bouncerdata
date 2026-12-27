@@ -75,6 +75,41 @@ DEFAULT_SERIES_LIST = SCRIPT_DIR / "series_list.csv"
 stealth = Stealth()
 
 # ============================================================
+# Ad / tracker / heavy-asset blocking (reduces RAM + prevents "Aw, Snap!")
+# Never touches cricinfo.com / espncricinfo.com / espn.com site scripts.
+# ============================================================
+_BLOCKED_AD_DOMAINS = (
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+    "googletagservices.com", "googletagmanager.com", "google-analytics.com",
+    "taboola.com", "rubiconproject.com", "advertising.com", "trustx.org",
+    "pubmatic.com", "criteo.com", "openx.net", "amazon-adsystem.com",
+    "adnxs.com", "casalemedia.com", "smartadserver.com", "outbrain.com",
+    "clevertap", "wzrk", "scorecardresearch.com", "quantserve.com",
+    "facebook.net", "chartbeat", "hotjar", "moatads", "onesignal",
+)
+_BLOCKED_RESOURCE_TYPES = {"image", "media", "font"}
+
+
+def _attach_ad_blocker(context, enabled=True):
+    """Abort third-party ad/tracker domains and heavy media/image/font assets."""
+    if not enabled:
+        return
+
+    def _route_filter(route):
+        req = route.request
+        if req.resource_type in _BLOCKED_RESOURCE_TYPES:
+            route.abort()
+            return
+        url_l = req.url.lower()
+        if any(dom in url_l for dom in _BLOCKED_AD_DOMAINS):
+            route.abort()
+            return
+        route.continue_()
+
+    context.route("**/*", _route_filter)
+
+
+# ============================================================
 # Chrome process cleanup — prevents orphaned browser instances
 # ============================================================
 # Global reference so signal/atexit handlers can close the browser
@@ -474,8 +509,9 @@ def discover_matches(page, series_id, series_url=None, series_name=None,
         return [], []
 
 
-def scrape_match_commentary(browser, context, page, match_url, max_innings=2):
-    """Scrape all ball-by-ball data for a match using scroll-based pagination.
+def scrape_match_commentary(browser, context, page, match_url, max_innings=2,
+                            use_fast_api=True, block_ads=True):
+    """Scrape all ball-by-ball data for a match (fast direct API with scroll fallback).
 
     Returns dict with:
         balls: list of ball dicts (hawkeye or basic)
@@ -490,8 +526,15 @@ def scrape_match_commentary(browser, context, page, match_url, max_innings=2):
         innings_failures: list of dicts - details of innings that failed to scrape
     """
 
-    # Set up response interceptor
+    # Set up response + request-header interceptors
     api_responses = []
+    captured_api = {"origin": None, "headers": {}}
+
+    def on_request(request):
+        if "hs-consumer-api" in request.url and "/comments" in request.url:
+            if not captured_api["origin"] and "/v1/" in request.url:
+                captured_api["origin"] = request.url.split("/v1/")[0]
+                captured_api["headers"] = dict(request.headers)
 
     def on_response(response):
         if "hs-consumer-api" in response.url and "/comments" in response.url:
@@ -503,6 +546,7 @@ def scrape_match_commentary(browser, context, page, match_url, max_innings=2):
                     f"  Warning: Failed to parse API response: {exc}", file=sys.stderr
                 )
 
+    page.on("request", on_request)
     page.on("response", on_response)
 
     full_url = match_url + "/ball-by-ball-commentary"
@@ -514,18 +558,21 @@ def scrape_match_commentary(browser, context, page, match_url, max_innings=2):
         if _recover_page(page, full_url):
             time.sleep(1.5)
         else:
+            page.remove_listener("request", on_request)
             page.remove_listener("response", on_response)
             raise e
 
     # Check page is alive before reading title (crash screen has no useful title)
     if not _page_is_alive(page):
         if not _recover_page(page, full_url):
+            page.remove_listener("request", on_request)
             page.remove_listener("response", on_response)
             raise Exception("Page crashed and could not be recovered")
         time.sleep(1.5)
 
     title = page.title()
     if "access denied" in title.lower():
+        page.remove_listener("request", on_request)
         page.remove_listener("response", on_response)
         # Retry once with a fresh context
         print(f"      Akamai block detected, retrying with fresh context...")
@@ -536,9 +583,17 @@ def scrape_match_commentary(browser, context, page, match_url, max_innings=2):
                 locale="en-US",
             )
             stealth.apply_stealth_sync(context2)
+            _attach_ad_blocker(context2, enabled=block_ads)
             page2 = context2.new_page()
 
             api_responses2 = []
+            captured_api2 = {"origin": None, "headers": {}}
+
+            def on_request2(request):
+                if "hs-consumer-api" in request.url and "/comments" in request.url:
+                    if not captured_api2["origin"] and "/v1/" in request.url:
+                        captured_api2["origin"] = request.url.split("/v1/")[0]
+                        captured_api2["headers"] = dict(request.headers)
 
             def on_response2(response):
                 if "hs-consumer-api" in response.url and "/comments" in response.url:
@@ -551,6 +606,7 @@ def scrape_match_commentary(browser, context, page, match_url, max_innings=2):
                             file=sys.stderr,
                         )
 
+            page2.on("request", on_request2)
             page2.on("response", on_response2)
 
             time.sleep(3)  # Wait before retry
@@ -566,7 +622,10 @@ def scrape_match_commentary(browser, context, page, match_url, max_innings=2):
                 raise Exception("Blocked by Akamai (retry also failed)")
 
             # Continue scraping with the new page/context
-            result = _scrape_innings_loop(page2, api_responses2, max_innings)
+            result = _scrape_innings_loop(
+                page2, api_responses2, max_innings,
+                captured_api=captured_api2, use_fast_api=use_fast_api,
+            )
             return result
         except Exception as retry_err:
             raise Exception(f"Blocked by Akamai: {retry_err}")
@@ -577,12 +636,125 @@ def scrape_match_commentary(browser, context, page, match_url, max_innings=2):
                 except Exception:
                     pass
 
-    result = _scrape_innings_loop(page, api_responses, max_innings)
+    result = _scrape_innings_loop(
+        page, api_responses, max_innings,
+        captured_api=captured_api, use_fast_api=use_fast_api,
+    )
+    page.remove_listener("request", on_request)
     page.remove_listener("response", on_response)
     return result
 
 
-def _scrape_innings_loop(page, api_responses, max_innings):
+def _try_direct_api_innings(page, captured_api, initial_check, max_innings):
+    """Fetch all innings directly via in-browser fetch() using captured session headers.
+
+    Triggers 1-2 natural End scrolls if headers haven't been observed yet, then
+    paginates `fromInningOver` across all innings without DOM scrolling or
+    fragile `.tippy-box` dropdown clicks. Returns list of ball dicts on full
+    success, or None to trigger transparent fallback to the scroll loop.
+    """
+    series_id = initial_check.get("seriesId")
+    match_id = initial_check.get("matchId")
+    innings_nums = initial_check.get("inningsNumbers") or list(range(1, max_innings + 1))
+    if not series_id or not match_id or not innings_nums:
+        return None
+
+    # Trigger up to 3 natural scrolls to let the page fire its first /comments request
+    _dismiss_overlays(page)
+    for _ in range(3):
+        if captured_api.get("origin"):
+            break
+        try:
+            page.keyboard.press("End")
+        except Exception:
+            return None
+        time.sleep(0.8)
+
+    api_origin = captured_api.get("origin")
+    if not api_origin:
+        return None
+
+    # Keep only safe custom/accept headers (browser supplies cookies/origin/referer)
+    clean_hdrs = {
+        k: v for k, v in (captured_api.get("headers") or {}).items()
+        if k.lower().startswith("x-") or k.lower() == "accept"
+    }
+
+    try:
+        res = page.evaluate(
+            """
+            async ({ apiOrigin, seriesId, matchId, inningsNums, hdrs }) => {
+                const allBalls = [];
+                const perInnings = {};
+                let failed = false;
+                for (const inn of inningsNums) {
+                    const seen = new Map();
+                    let fromOver = null;
+                    let pages = 0;
+                    let ok = true;
+                    while (pages < 120) {
+                        const params = new URLSearchParams({
+                            lang: 'en',
+                            seriesId: String(seriesId),
+                            matchId: String(matchId),
+                            inningNumber: String(inn),
+                            commentType: 'ALL',
+                            sortDirection: 'DESC',
+                        });
+                        if (fromOver !== null) params.set('fromInningOver', String(fromOver));
+                        const url = `${apiOrigin}/v1/pages/match/comments?${params.toString()}`;
+                        const resp = await fetch(url, { headers: hdrs, credentials: 'include' });
+                        if (!resp.ok) {
+                            ok = false;
+                            perInnings[inn] = { status: resp.status, balls: seen.size, pages };
+                            break;
+                        }
+                        const j = await resp.json();
+                        for (const c of (j.comments || [])) {
+                            if (c.overNumber != null && c.id != null) seen.set(c.id, c);
+                        }
+                        pages++;
+                        if (j.nextInningOver == null || j.nextInningOver === fromOver) break;
+                        fromOver = j.nextInningOver;
+                        await new Promise(r => setTimeout(r, 120));
+                    }
+                    if (!ok) {
+                        failed = true;
+                        break;
+                    }
+                    const arr = [...seen.values()].sort(
+                        (a, b) => (a.overNumber - b.overNumber) || (a.ballNumber - b.ballNumber)
+                    );
+                    perInnings[inn] = { status: 200, balls: arr.length, pages };
+                    for (const b of arr) allBalls.push(b);
+                }
+                return { failed, allBalls, perInnings };
+            }
+            """,
+            {
+                "apiOrigin": api_origin,
+                "seriesId": series_id,
+                "matchId": match_id,
+                "inningsNums": innings_nums,
+                "hdrs": clean_hdrs,
+            },
+        )
+    except Exception as e:
+        print(f"      Fast API fetch error ({e}), falling back to scroll loop")
+        return None
+
+    if not res or res.get("failed") or not res.get("allBalls"):
+        print(f"      Fast API incomplete ({(res or {}).get('perInnings')}), falling back to scroll loop")
+        return None
+
+    per_inn = res.get("perInnings") or {}
+    summary = ", ".join(f"inn{k}={v['balls']}b/{v['pages']}p" for k, v in sorted(per_inn.items()))
+    print(f"      Fast API direct fetch: {len(res['allBalls'])} balls ({summary})")
+    return res["allBalls"]
+
+
+def _scrape_innings_loop(page, api_responses, max_innings,
+                         captured_api=None, use_fast_api=True):
     """Core innings scraping loop, shared by initial attempt and retry."""
 
     # Early check: does this match have rich ball-by-ball data?
@@ -598,12 +770,18 @@ def _scrape_innings_loop(page, api_responses, max_innings):
                 const comments = content.comments || [];
                 const hasRich = comments.some(c => c.wagonX != null || c.predictions != null);
                 const hasBalls = comments.some(c => c.overNumber != null);
+                const inningsNumbers = (content.innings || [])
+                    .map(i => i.inningNumber)
+                    .filter(n => n != null);
                 return {
                     hasRich, hasBalls, commentCount: comments.length,
                     matchFormat: match.format,
                     internationalClassId: match.internationalClassId,
                     gender: match.gender,
                     slug: match.slug || '',
+                    seriesId: (match.series || {}).objectId || null,
+                    matchId: match.objectId || null,
+                    inningsNumbers,
                     teams: (match.teams || []).map(t => t.team?.abbreviation || ''),
                 };
             } catch(e) {
@@ -630,6 +808,20 @@ def _scrape_innings_loop(page, api_responses, max_innings):
 
     if not has_hawkeye:
         print(f"      (no rich data - scraping basic ball-by-ball)")
+
+    # Fast path: direct in-browser API pagination across all innings (no 200-scroll loop)
+    if use_fast_api and captured_api is not None:
+        fast_balls = _try_direct_api_innings(page, captured_api, initial_check, max_innings)
+        if fast_balls:
+            innings_expected = len(initial_check.get("inningsNumbers") or []) or max_innings
+            innings_scraped = len(set(b.get("inningNumber") for b in fast_balls))
+            return {
+                "balls": fast_balls, "has_hawkeye": has_hawkeye, "scorecard": None,
+                "match_meta": match_meta, "innings_data": innings_data,
+                "detected_format": detected_format, "detected_gender": detected_gender,
+                "innings_expected": innings_expected, "innings_scraped": innings_scraped,
+                "innings_failures": [],
+            }
 
     # Discover available innings from the dropdown
     available_innings = _discover_innings(page)
@@ -1611,6 +1803,16 @@ def main():
         help="Custom path to fixtures parquet file (default: {output_dir}/fixtures.parquet). "
              "Useful for running parallel scrapers per format without write conflicts.",
     )
+    parser.add_argument(
+        "--no-fast-api",
+        action="store_true",
+        help="Disable direct in-browser API pagination and use legacy scroll loop only.",
+    )
+    parser.add_argument(
+        "--no-block-ads",
+        action="store_true",
+        help="Disable 3rd-party ad/tracker/media request blocking.",
+    )
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
@@ -1756,6 +1958,7 @@ def main():
             locale="en-US",
         )
         stealth.apply_stealth_sync(context)
+        _attach_ad_blocker(context, enabled=not args.no_block_ads)
 
         page = context.new_page()
 
@@ -1862,6 +2065,7 @@ def main():
                     locale="en-US",
                 )
                 stealth.apply_stealth_sync(context)
+                _attach_ad_blocker(context, enabled=not args.no_block_ads)
                 page = context.new_page()
                 series_since_recycle = 0
 
@@ -1933,7 +2137,9 @@ def main():
                 try:
                     t0 = time.time()
                     result = scrape_match_commentary(
-                        browser, context, page, match_url, max_innings=max_innings
+                        browser, context, page, match_url, max_innings=max_innings,
+                        use_fast_api=not args.no_fast_api,
+                        block_ads=not args.no_block_ads,
                     )
                     elapsed = time.time() - t0
 
