@@ -23,9 +23,210 @@ Usage:
 """
 
 import argparse
+import re
 import time
+from collections import defaultdict
 from pathlib import Path
 import duckdb
+
+_RE_CAUGHT_B = re.compile(r"\bc\s+(?:&dagger;|†)?\s*(.+?)\s+b\s+", re.I)
+_RE_CAUGHT_AND_B = re.compile(r"\bc\s*&\s*b\s+([^\d(]+)", re.I)
+_RE_STUMPED_B = re.compile(r"\bst\s+(?:&dagger;|†)?\s*(.+?)\s+b\s+", re.I)
+_RE_RUNOUT_PARENS = re.compile(r"\brun\s+out\s*\(([^)]+)\)", re.I)
+_RE_SUB_PREFIX = re.compile(r"^\s*sub\b", re.I)
+
+
+def _norm_fielder_name(s: str) -> str:
+    s = re.sub(r"[^a-zA-Z'\-\s]", " ", s or "")
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def _match_dismissal_name(raw_name: str, entries: list[tuple[str, str]]) -> str | None:
+    if not raw_name or not entries:
+        return None
+    rn = _norm_fielder_name(raw_name)
+    if not rn:
+        return None
+    toks = rn.split()
+    last = toks[-1]
+    cands = []
+    for pid, nm in entries:
+        full_n = _norm_fielder_name(nm)
+        if not full_n:
+            continue
+        if rn == full_n:
+            return pid
+        ftoks = full_n.split()
+        if not ftoks:
+            continue
+        if ftoks[-1] == last or full_n.endswith(" " + rn):
+            score = (
+                4 if (len(toks) >= 2 and ftoks[0].startswith(toks[0][0]))
+                else (3 if len(toks) == 1 else 2)
+            )
+            cands.append((score, pid))
+    if not cands:
+        return None
+    cands.sort(key=lambda x: -x[0])
+    if len(cands) >= 2 and cands[0][0] == cands[1][0]:
+        return None
+    return cands[0][1]
+
+
+def _backfill_dismissal_fielders(con: duckdb.DuckDBPyConnection, espn_dir: Path) -> None:
+    """Backfill NULL fielder1_id/fielder2_id/fielder1_is_sub on caught/stumped/run-out wickets from dismissal_text + Playing XIs."""
+    t_bf = time.time()
+    # Collect dismissal_text for wickets missing fielder1_id directly from ESPN ball bundles
+    dtxt_selects = []
+    for fg in BUCKET_META:
+        bp = espn_dir / f"espn_balls_{fg}.parquet"
+        if not bp.exists():
+            continue
+        cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{bp.as_posix()}')").fetchall()}
+        if "dismissal_text" not in cols:
+            continue
+        dtxt_selects.append(f"""
+            SELECT
+                CAST(match_id AS VARCHAR) AS match_id,
+                CAST(innings_number AS INTEGER) AS innings,
+                CAST(over_number AS INTEGER) - 1 AS over,
+                CAST(ball_number AS INTEGER) AS ball,
+                CAST(dismissal_text AS VARCHAR) AS dismissal_text
+            FROM read_parquet('{bp.as_posix()}')
+            WHERE COALESCE(is_wicket, FALSE) = TRUE
+              AND dismissal_text IS NOT NULL
+              AND LENGTH(TRIM(dismissal_text)) > 0
+        """)
+    if not dtxt_selects:
+        return
+
+    con.execute("""
+        CREATE TEMP TABLE _bf_dtxt AS
+        SELECT match_id, innings, over, ball, ANY_VALUE(dismissal_text) AS dismissal_text
+        FROM (""" + "\nUNION ALL\n".join(dtxt_selects) + """)
+        GROUP BY 1, 2, 3, 4
+    """)
+
+    # Build per-(match_id, team) Playing XI lookup from squads + batting/bowling appearances
+    player_names = {
+        str(pid): (pname or fname or str(pid))
+        for pid, pname, fname in con.execute(
+            "SELECT player_id, player_name, full_name FROM cricinfo_unified.players"
+        ).fetchall()
+    }
+    xi_by_mt: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)
+    for mid, tname, pid, pname in con.execute("""
+        SELECT DISTINCT CAST(match_id AS VARCHAR), team_name, CAST(player_id AS VARCHAR),
+               COALESCE(player_name, short_name)
+        FROM cricinfo_unified.squads
+        WHERE match_id IS NOT NULL AND team_name IS NOT NULL AND player_id IS NOT NULL
+    """).fetchall():
+        xi_by_mt[(mid, tname)][pid] = player_names.get(pid, pname or pid)
+
+    for mid, tname, pid in con.execute("""
+        SELECT DISTINCT match_id, batting_team, batter_id FROM cricinfo_unified.deliveries WHERE batter_id IS NOT NULL
+        UNION
+        SELECT DISTINCT match_id, batting_team, non_striker_id FROM cricinfo_unified.deliveries WHERE non_striker_id IS NOT NULL
+        UNION
+        SELECT DISTINCT match_id, bowling_team, bowler_id FROM cricinfo_unified.deliveries WHERE bowler_id IS NOT NULL
+        UNION
+        SELECT DISTINCT match_id, bowling_team, fielder1_id FROM cricinfo_unified.deliveries WHERE fielder1_id IS NOT NULL
+    """).fetchall():
+        if mid and tname and pid and pid not in xi_by_mt[(mid, tname)]:
+            xi_by_mt[(mid, tname)][pid] = player_names.get(pid, pid)
+
+    entries_cache: dict[tuple[str, str], list[tuple[str, str]]] = {}
+
+    # Query all caught/stumped/run-out wickets currently missing fielder1_id
+    missing = con.execute("""
+        SELECT d.delivery_id, d.match_id, d.bowling_team, d.wicket_kind, d.bowler_id, dt.dismissal_text
+        FROM cricinfo_unified.deliveries d
+        JOIN _bf_dtxt dt
+          ON dt.match_id = d.match_id
+         AND dt.innings = d.innings
+         AND dt.over = d.over
+         AND dt.ball = d.ball
+        WHERE d.is_wicket = TRUE
+          AND d.fielder1_id IS NULL
+          AND d.wicket_kind IN ('caught', 'caught and bowled', 'stumped', 'run out')
+    """).fetchall()
+
+    updates = []
+    for did, mid, bteam, wkind, bwl_id, dtxt in missing:
+        if not dtxt:
+            continue
+        k = (mid, bteam)
+        entries = entries_cache.get(k)
+        if entries is None:
+            entries = list(xi_by_mt.get(k, {}).items())
+            entries_cache[k] = entries
+
+        f1, f2, is_sub1, is_sub2 = None, None, False, False
+        if wkind == "caught and bowled" or _RE_CAUGHT_AND_B.search(dtxt):
+            f1 = bwl_id
+        elif wkind == "caught":
+            m = _RE_CAUGHT_B.search(dtxt)
+            if m:
+                raw = m.group(1).strip()
+                if _RE_SUB_PREFIX.match(raw):
+                    is_sub1 = True
+                else:
+                    f1 = _match_dismissal_name(raw, entries)
+        elif wkind == "stumped":
+            m = _RE_STUMPED_B.search(dtxt)
+            if m:
+                raw = m.group(1).strip()
+                if _RE_SUB_PREFIX.match(raw):
+                    is_sub1 = True
+                else:
+                    f1 = _match_dismissal_name(raw, entries)
+        elif wkind == "run out":
+            m = _RE_RUNOUT_PARENS.search(dtxt)
+            if m:
+                parts = [x.strip() for x in m.group(1).split("/") if x.strip()]
+                if len(parts) >= 1:
+                    if _RE_SUB_PREFIX.match(parts[0]):
+                        is_sub1 = True
+                    else:
+                        f1 = _match_dismissal_name(parts[0], entries)
+                if len(parts) >= 2:
+                    if _RE_SUB_PREFIX.match(parts[1]):
+                        is_sub2 = True
+                    else:
+                        f2 = _match_dismissal_name(parts[1], entries)
+
+        if f1 or f2 or is_sub1 or is_sub2:
+            updates.append((did, f1, f2, is_sub1, is_sub2))
+
+    if updates:
+        con.execute("CREATE TEMP TABLE _bf_updates (delivery_id VARCHAR, f1 VARCHAR, f2 VARCHAR, sub1 BOOLEAN, sub2 BOOLEAN)")
+        con.executemany("INSERT INTO _bf_updates VALUES (?, ?, ?, ?, ?)", updates)
+        con.execute("""
+            UPDATE cricinfo_unified.deliveries AS d
+            SET fielder1_id = COALESCE(d.fielder1_id, u.f1),
+                fielder2_id = COALESCE(d.fielder2_id, u.f2),
+                fielder1_is_sub = (d.fielder1_is_sub OR u.sub1),
+                fielder2_is_sub = (d.fielder2_is_sub OR u.sub2),
+                wicket_kind = CASE
+                    WHEN d.wicket_kind = 'caught' AND COALESCE(d.fielder1_id, u.f1) = d.bowler_id
+                    THEN 'caught and bowled'
+                    ELSE d.wicket_kind
+                END
+            FROM _bf_updates u
+            WHERE d.delivery_id = u.delivery_id
+        """)
+
+    stats = con.execute("""
+        SELECT wicket_kind, COUNT(*) AS n,
+               SUM(CASE WHEN fielder1_id IS NOT NULL THEN 1 ELSE 0 END) AS with_id,
+               SUM(CASE WHEN fielder1_is_sub THEN 1 ELSE 0 END) AS subs
+        FROM cricinfo_unified.deliveries
+        WHERE is_wicket AND wicket_kind IN ('caught', 'caught and bowled', 'stumped', 'run out')
+        GROUP BY 1 ORDER BY 2 DESC
+    """).fetchall()
+    print(f"Fielder backfill applied {len(updates):,} updates in {time.time() - t_bf:.1f}s:")
+    for wk, n, wid, subs in stats:
+        print(f"  {wk:<18} total={n:>7,}  fielder1_id={wid:>7,} ({100.0*wid/max(1,n):5.1f}%)  sub={subs:>5,}")
 
 # Bucket -> (canonical match_type, gender, team_type, max_innings, default_overs)
 BUCKET_META = {
@@ -568,6 +769,9 @@ def materialize_unified(espn_dir: Path, source_db: Path | None, target_db: Path,
         con.execute(f"CREATE TABLE cricinfo_unified.squads AS SELECT * FROM read_parquet('{sq_path.as_posix()}')")
     else:
         con.execute("CREATE TABLE cricinfo_unified.squads (match_id VARCHAR, team_id VARCHAR, team_name VARCHAR, player_id VARCHAR, player_name VARCHAR, short_name VARCHAR, is_captain BOOLEAN, is_keeper BOOLEAN, is_starter BOOLEAN, batting_order_hint INTEGER)")
+
+    # 8b. Backfill dismissal fielder1_id / fielder2_id / is_sub from dismissal_text + Playing XIs
+    _backfill_dismissal_fielders(con, espn_dir)
 
     # 9. Automated Integrity Assertions (real verification!)
     print("\n================ UNIFIED CRICINFO INTEGRITY AUDIT ================")

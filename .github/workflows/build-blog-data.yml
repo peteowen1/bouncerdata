@@ -128,6 +128,18 @@ jobs:
             echo "::warning::t20_props_predictions.parquet not available yet"
           fi
 
+      - name: Download cricket fielding ratings (xCatch + Ground Runs)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.WORKFLOW_PAT }}
+        run: |
+          mkdir -p blog
+          if gh release download espn-playbyplay -p "fielding-ratings.parquet" -D blog/; then
+            echo "Downloaded fielding-ratings.parquet"
+          else
+            echo "::warning::fielding-ratings.parquet not available yet"
+          fi
+
       - name: Aggregate
         run: Rscript scripts/build_blog_data.R
 
