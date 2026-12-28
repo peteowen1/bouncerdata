@@ -509,16 +509,42 @@ def materialize_unified(espn_dir: Path, source_db: Path | None, target_db: Path,
         dedup_b AS (
             SELECT player_id, ANY_VALUE(ball_name) AS ball_name, ANY_VALUE(ball_team) AS ball_team
             FROM from_balls GROUP BY 1
+        ),
+        intl_team_counts AS (
+            SELECT player_id, REGEXP_REPLACE(team_name, ' Women$', '') AS intl_country, COUNT(*) AS n_balls
+            FROM (
+                SELECT d.batter_id AS player_id, d.batting_team AS team_name
+                FROM cricinfo_unified.deliveries d
+                JOIN cricinfo_unified.matches m ON m.match_id = d.match_id
+                WHERE m.team_type = 'international'
+                  AND d.batter_id IS NOT NULL AND d.batting_team IS NOT NULL
+                UNION ALL
+                SELECT d.bowler_id AS player_id, d.bowling_team AS team_name
+                FROM cricinfo_unified.deliveries d
+                JOIN cricinfo_unified.matches m ON m.match_id = d.match_id
+                WHERE m.team_type = 'international'
+                  AND d.bowler_id IS NOT NULL AND d.bowling_team IS NOT NULL
+            ) t
+            GROUP BY 1, 2
+        ),
+        best_intl AS (
+            SELECT player_id, intl_country
+            FROM (
+                SELECT player_id, intl_country,
+                       ROW_NUMBER() OVER (PARTITION BY player_id ORDER BY n_balls DESC, intl_country ASC) AS rn
+                FROM intl_team_counts
+            ) WHERE rn = 1
         )
         SELECT
             COALESCE(sp.player_id, db.player_id) AS player_id,
             COALESCE(sp.display_name, sp.full_name, db.ball_name) AS player_name,
             COALESCE(sp.full_name, db.ball_name) AS full_name,
-            COALESCE(sp.country_team, db.ball_team) AS country,
+            COALESCE(bi.intl_country, sp.country_team, db.ball_team) AS country,
             sp.batting_style,
             sp.bowling_style
         FROM dedup_b db
         FULL OUTER JOIN espn_sum_players sp ON sp.player_id = db.player_id
+        LEFT JOIN best_intl bi ON bi.player_id = COALESCE(sp.player_id, db.player_id)
         WHERE COALESCE(sp.player_id, db.player_id) IS NOT NULL
     """)
 
