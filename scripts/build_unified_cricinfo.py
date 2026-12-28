@@ -116,7 +116,7 @@ def verify_parity(espn_dir: Path, db_path: Path):
     con.close()
 
 
-def materialize_unified(espn_dir: Path, source_db: Path | None, target_db: Path):
+def materialize_unified(espn_dir: Path, source_db: Path | None, target_db: Path, hawkeye_dir: Path | None = None):
     """Materialize unified Cricinfo-only canonical tables into target_db (schema `cricinfo_unified`)."""
     t0 = time.time()
     target_db.parent.mkdir(parents=True, exist_ok=True)
@@ -247,8 +247,36 @@ def materialize_unified(espn_dir: Path, source_db: Path | None, target_db: Path)
             )
         """)
 
-    # 3. Build Hawkeye lookup from source DuckDB `cricinfo.balls` (if attached)
-    if has_src:
+    # 3. Build Hawkeye lookup from fresh --hawkeye-dir bundles OR source DuckDB `cricinfo.balls`
+    hw_files = sorted(hawkeye_dir.glob("cricinfo_balls_*.parquet")) if (hawkeye_dir and hawkeye_dir.exists()) else []
+    if hw_files:
+        hw_glob = (hawkeye_dir / "cricinfo_balls_*.parquet").as_posix()
+        print(f"Loading fresh Hawkeye bundles ({len(hw_files)} files) from {hawkeye_dir}...")
+        con.execute(f"""
+            CREATE TEMP TABLE hawkeye_balls AS
+            SELECT * EXCLUDE (rn) FROM (
+                SELECT
+                    CAST(match_id AS VARCHAR) AS match_id,
+                    CAST(innings_number AS INTEGER) AS innings,
+                    CAST(over_number AS INTEGER) AS over_number,
+                    CAST(ball_number AS INTEGER) AS ball,
+                    TRY_CAST(wagon_x AS DOUBLE) AS wagon_x,
+                    TRY_CAST(wagon_y AS DOUBLE) AS wagon_y,
+                    TRY_CAST(wagon_zone AS INTEGER) AS wagon_zone,
+                    CAST(pitch_line AS VARCHAR) AS pitch_line,
+                    CAST(pitch_length AS VARCHAR) AS pitch_length,
+                    CAST(shot_type AS VARCHAR) AS shot_type,
+                    TRY_CAST(shot_control AS INTEGER) AS shot_control,
+                    TRY_CAST(predicted_score AS DOUBLE) AS predicted_score,
+                    TRY_CAST(win_probability AS DOUBLE) AS win_probability,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY CAST(match_id AS VARCHAR), CAST(innings_number AS INTEGER), CAST(over_number AS INTEGER), CAST(ball_number AS INTEGER)
+                        ORDER BY (CASE WHEN wagon_x IS NOT NULL THEN 0 ELSE 1 END), CAST(id AS VARCHAR)
+                    ) AS rn
+                FROM read_parquet('{hw_glob}', union_by_name=true)
+            ) WHERE rn = 1
+        """)
+    elif has_src:
         con.execute("""
             CREATE TEMP TABLE hawkeye_balls AS
             SELECT * EXCLUDE (rn) FROM (
@@ -267,6 +295,10 @@ def materialize_unified(espn_dir: Path, source_db: Path | None, target_db: Path)
                 FROM src_db.cricinfo.balls
             ) WHERE rn = 1
         """)
+    else:
+        con.execute("CREATE TEMP TABLE hawkeye_balls (match_id VARCHAR, innings INTEGER, over_number INTEGER, ball INTEGER, wagon_x DOUBLE, wagon_y DOUBLE, wagon_zone INTEGER, pitch_line VARCHAR, pitch_length VARCHAR, shot_type VARCHAR, shot_control INTEGER, predicted_score DOUBLE, win_probability DOUBLE)")
+
+    if has_src:
         con.execute("""
             CREATE TEMP TABLE src_cricinfo_matches AS
             SELECT DISTINCT
@@ -292,7 +324,6 @@ def materialize_unified(espn_dir: Path, source_db: Path | None, target_db: Path)
             ) WHERE rn = 1
         """)
     else:
-        con.execute("CREATE TEMP TABLE hawkeye_balls (match_id VARCHAR, innings INTEGER, over_number INTEGER, ball INTEGER, wagon_x DOUBLE, wagon_y DOUBLE, wagon_zone INTEGER, pitch_line VARCHAR, pitch_length VARCHAR, shot_type VARCHAR, shot_control INTEGER, predicted_score DOUBLE, win_probability DOUBLE)")
         con.execute("CREATE TEMP TABLE src_cricinfo_matches (match_id VARCHAR, series_id VARCHAR, series_name VARCHAR, ground_name VARCHAR, city_name VARCHAR, country_name VARCHAR, start_date VARCHAR, team1_name VARCHAR, team2_name VARCHAR, status_text VARCHAR, umpire1_name VARCHAR, umpire2_name VARCHAR, tv_umpire_name VARCHAR, match_referee_name VARCHAR, potm_player_id VARCHAR)")
         con.execute("CREATE TEMP TABLE src_fixtures (match_id VARCHAR, series_id VARCHAR, series_name VARCHAR, fix_date VARCHAR)")
 
@@ -531,14 +562,16 @@ def main():
     ap.add_argument("--duckdb", default="bouncer.duckdb", help="Path to existing bouncer.duckdb (read-only)")
     ap.add_argument("--verify-parity", action="store_true", help="Run parity audit against cricsheet.*")
     ap.add_argument("--materialize-db", default=None, help="Output DuckDB path to materialize cricinfo_unified.* tables")
+    ap.add_argument("--hawkeye-dir", default=None, help="Optional dir of fresh cricinfo_balls_*.parquet bundles for Tier-2 Hawkeye join")
     args = ap.parse_args()
 
     espn_dir = Path(args.espn_dir)
     src_db = Path(args.duckdb) if args.duckdb else None
+    hw_dir = Path(args.hawkeye_dir) if args.hawkeye_dir else None
     if args.verify_parity:
         verify_parity(espn_dir, src_db)
     if args.materialize_db:
-        materialize_unified(espn_dir, src_db, Path(args.materialize_db))
+        materialize_unified(espn_dir, src_db, Path(args.materialize_db), hawkeye_dir=hw_dir)
 
 
 if __name__ == "__main__":
