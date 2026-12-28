@@ -188,6 +188,8 @@ def materialize_unified(espn_dir: Path, source_db: Path | None, target_db: Path,
                     CAST(total_innings_wickets AS INTEGER) AS wickets_fallen,
                     TRY_CAST(SPLIT_PART(CAST(ball_date AS VARCHAR), 'T', 1) AS DATE) AS ball_dt
                 FROM read_parquet('{bp.as_posix()}')
+                WHERE TRY_CAST(over_number AS INTEGER) >= 1
+                  AND TRY_CAST(ball_number AS INTEGER) >= 1
             """)
         cp = espn_dir / f"catalog_{fg}.parquet"
         if cp.exists():
@@ -336,22 +338,28 @@ def materialize_unified(espn_dir: Path, source_db: Path | None, target_db: Path,
         con.execute("CREATE TEMP TABLE src_fixtures (match_id VARCHAR, series_id VARCHAR, series_name VARCHAR, fix_date VARCHAR)")
 
     # 4. Deduplicate matches across buckets (prefer international bucket over club if any overlap)
+    # Also enforce physical match-shape hygiene on MDM (catch-all fc_* catalog contains
+    # misfiled T20/OD/U17 matches with max_inn<=2 & max_ov<=50 that would inflate FC wicket rates).
     con.execute("""
         CREATE TEMP TABLE match_dedup AS
-        SELECT * EXCLUDE (rn) FROM (
+        SELECT * EXCLUDE (rn, max_inn, max_ov) FROM (
             SELECT
                 match_id, match_type, gender, team_type,
                 MIN(ball_dt) AS min_ball_dt,
                 MIN(batting_team) AS b_team1,
                 MAX(batting_team) AS b_team2,
                 COUNT(*) AS n_balls,
+                MAX(innings) AS max_inn,
+                MAX(over) AS max_ov,
                 ROW_NUMBER() OVER (
                     PARTITION BY match_id
                     ORDER BY (CASE WHEN team_type = 'international' THEN 0 ELSE 1 END), COUNT(*) DESC
                 ) AS rn
             FROM raw_espn_balls
             GROUP BY match_id, match_type, gender, team_type
-        ) WHERE rn = 1
+        )
+        WHERE rn = 1
+          AND (match_type <> 'MDM' OR max_inn > 2 OR max_ov > 50)
     """)
 
     # 5. Materialize `cricinfo_unified.matches`
