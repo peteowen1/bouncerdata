@@ -1,9 +1,17 @@
 # Daily Akamai-Free ESPN Play-by-Play & Summary Sync
 #
-# Keeps all 6 international buckets (current year) plus recent finished
-# franchise/domestic matches (last 21 days from fixtures.parquet) and match
-# summary/squads metadata up to date daily in ~3-5 minutes with zero browser
-# and zero Akamai blocks.
+# 100% Akamai-free daily cricket pipeline:
+#   1. Discovers all finished international, franchise & domestic matches over
+#      the last N days via ESPN's public scoreboard/header API (zero Playwright,
+#      zero dependency on Akamai-gated fixtures.parquet).
+#   2. Scrapes ball-by-ball play-by-play across all 12 format/gender buckets
+#      (current-year Statsguru internationals + newly discovered club/domestic
+#      matches) and merges into `espn-playbyplay` bundles with shrink guards.
+#   3. Scrapes match metadata, toss, officials, 22-player Playing XIs, and
+#      batting/bowling styles via ESPN's public summary API and merges into
+#      espn_matches.parquet / espn_squads.parquet / espn_players.parquet.
+#
+# Runs daily at 11:00 UTC (~3-6 min). Completion triggers `Build blog data`.
 
 name: ESPN Daily Sync
 
@@ -13,9 +21,9 @@ on:
   workflow_dispatch:
     inputs:
       days:
-        description: 'Lookback window in days for finished club fixtures & summaries'
+        description: 'Lookback window in days for ESPN scoreboard discovery & summaries'
         required: false
-        default: '21'
+        default: '14'
         type: string
 
 permissions:
@@ -38,15 +46,12 @@ jobs:
           python-version: '3.12'
       - run: pip install requests pyarrow duckdb
 
-      - name: Download fixtures and existing bundles
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Discover recent finished matches via Akamai-free ESPN API
         run: |
-          mkdir -p cricinfo espn_playbyplay/combined espn_playbyplay/summary
-          gh release download cricinfo -p "fixtures.parquet" -D cricinfo || true
-          for stem in espn_matches espn_squads espn_players; do
-            gh release download espn-playbyplay -p "${stem}.parquet" -D espn_playbyplay/combined || true
-          done
+          mkdir -p espn_playbyplay/combined espn_playbyplay/summary espn_playbyplay/recent
+          python scripts/espn_scoreboard_discover.py \
+            --days "${{ inputs.days || '14' }}" \
+            --output-dir espn_playbyplay/recent
 
       - name: Sync current-year international play-by-play (all 6 formats)
         env:
@@ -54,7 +59,7 @@ jobs:
         run: |
           CUR_YR=$(date -u +%Y)
           for FMT in test_male odi_male t20i_male test_female odi_female t20i_female; do
-            echo "=== Syncing ${FMT} (${CUR_YR}) ==="
+            echo "=== Syncing international ${FMT} (${CUR_YR}) ==="
             gh release download espn-playbyplay -p "espn_balls_${FMT}.parquet" -D espn_playbyplay/combined || true
             gh release download espn-playbyplay -p "no_balls_${FMT}.txt" -D espn_playbyplay || true
             SKIP_ARG=""
@@ -71,7 +76,7 @@ jobs:
               --refresh-catalog \
               $SKIP_ARG \
               --match-workers "$MW" \
-              --max-minutes 8
+              --max-minutes 6
             if ls espn_playbyplay/"$FMT"/*_balls.parquet >/dev/null 2>&1; then
               python scripts/espn_playbyplay_scraper.py --format "$FMT" --combine-only $MERGE_ARG
               gh release upload espn-playbyplay "espn_playbyplay/combined/espn_balls_${FMT}.parquet" --clobber
@@ -82,30 +87,65 @@ jobs:
             fi
           done
 
-      - name: Sync recent finished match summaries & squads (last ${{ inputs.days || '21' }} days)
+      - name: Sync recent finished franchise & domestic club play-by-play (all 6 club buckets)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ -f "cricinfo/fixtures.parquet" ]; then
+          for FMT in t20_club_male t20_club_female od_club_male od_club_female fc_male fc_female; do
+            ID_FILE="espn_playbyplay/recent/recent_ids_${FMT}.txt"
+            [ -s "$ID_FILE" ] || continue
+            echo "=== Syncing club ${FMT} from $(wc -l < "$ID_FILE") recent matches ==="
+            gh release download espn-playbyplay -p "espn_balls_${FMT}.parquet" -D espn_playbyplay/combined || true
+            gh release download espn-playbyplay -p "no_balls_${FMT}.txt" -D espn_playbyplay || true
             SKIP_ARG=""
-            if [ -f "espn_playbyplay/combined/espn_matches.parquet" ]; then
-              SKIP_ARG="--skip-from-bundle espn_playbyplay/combined/espn_matches.parquet"
+            MERGE_ARG=""
+            if [ -f "espn_playbyplay/combined/espn_balls_${FMT}.parquet" ]; then
+              SKIP_ARG="--skip-from-bundle espn_playbyplay/combined/espn_balls_${FMT}.parquet"
+              MERGE_ARG="--merge-bundle espn_playbyplay/combined/espn_balls_${FMT}.parquet"
             fi
-            python scripts/espn_summary_scraper.py \
-              --from-fixtures cricinfo/fixtures.parquet \
-              --days "${{ inputs.days || '21' }}" \
+            MW=2
+            if [[ "$FMT" == fc_* ]]; then MW=1; fi
+            python scripts/espn_playbyplay_scraper.py \
+              --format "$FMT" \
+              --from-id-list "$ID_FILE" \
               $SKIP_ARG \
-              --workers 8 \
-              --max-minutes 10 \
-              --output-dir espn_playbyplay/summary
-            python scripts/espn_summary_scraper.py \
-              --combine-only \
-              --output-dir espn_playbyplay/summary \
-              --merge-dir espn_playbyplay/combined
-            for stem in espn_matches espn_squads espn_players; do
-              f="espn_playbyplay/combined/${stem}.parquet"
-              if [ -f "$f" ]; then
-                gh release upload espn-playbyplay "$f" --clobber
-              fi
-            done
+              --match-workers "$MW" \
+              --max-minutes 6
+            if ls espn_playbyplay/"$FMT"/*_balls.parquet >/dev/null 2>&1; then
+              python scripts/espn_playbyplay_scraper.py --format "$FMT" --combine-only $MERGE_ARG
+              gh release upload espn-playbyplay "espn_playbyplay/combined/espn_balls_${FMT}.parquet" --clobber
+            fi
+            if [ -f "espn_playbyplay/no_balls_${FMT}.txt" ]; then
+              sort -u "espn_playbyplay/no_balls_${FMT}.txt" -o "espn_playbyplay/no_balls_${FMT}.txt"
+              gh release upload espn-playbyplay "espn_playbyplay/no_balls_${FMT}.txt" --clobber
+            fi
+          done
+
+      - name: Sync match summaries, Playing XIs & players for recent finished matches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for stem in espn_matches espn_squads espn_players; do
+            gh release download espn-playbyplay -p "${stem}.parquet" -D espn_playbyplay/combined || true
+          done
+          SKIP_ARG=""
+          if [ -f "espn_playbyplay/combined/espn_matches.parquet" ]; then
+            SKIP_ARG="--skip-from-bundle espn_playbyplay/combined/espn_matches.parquet"
           fi
+          python scripts/espn_summary_scraper.py \
+            --from-fixtures espn_playbyplay/recent/recent_fixtures.parquet \
+            --days 0 \
+            $SKIP_ARG \
+            --workers 8 \
+            --max-minutes 8 \
+            --output-dir espn_playbyplay/summary
+          python scripts/espn_summary_scraper.py \
+            --combine-only \
+            --output-dir espn_playbyplay/summary \
+            --merge-dir espn_playbyplay/combined
+          for stem in espn_matches espn_squads espn_players; do
+            f="espn_playbyplay/combined/${stem}.parquet"
+            if [ -f "$f" ]; then
+              gh release upload espn-playbyplay "$f" --clobber
+            fi
+          done
