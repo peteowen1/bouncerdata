@@ -197,7 +197,15 @@ def materialize_unified(espn_dir: Path, source_db: Path | None, target_db: Path,
             t2_expr = "CAST(team2 AS VARCHAR)" if "team2" in c_cols else "CAST(NULL AS VARCHAR)"
             win_expr = "CAST(winner AS VARCHAR)" if "winner" in c_cols else "CAST(NULL AS VARCHAR)"
             mnum_expr = "CAST(match_number AS VARCHAR)" if "match_number" in c_cols else "CAST(NULL AS VARCHAR)"
-            ev_expr = "CAST(series_name AS VARCHAR)" if "series_name" in c_cols else "CAST(NULL AS VARCHAR)"
+            ev_expr = (
+                "CAST(series_name AS VARCHAR)"
+                if "series_name" in c_cols
+                else (
+                    "CAST(match_number AS VARCHAR)"
+                    if (team_type == "club" and "match_number" in c_cols)
+                    else "CAST(NULL AS VARCHAR)"
+                )
+            )
             sid_expr = "CAST(series_id AS VARCHAR)" if "series_id" in c_cols else "CAST(NULL AS VARCHAR)"
             cat_selects.append(f"""
                 SELECT
