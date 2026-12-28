@@ -177,7 +177,13 @@ def materialize_unified(espn_dir: Path, source_db: Path | None, target_db: Path,
                     CASE
                         WHEN COALESCE(is_wicket, FALSE)
                          AND LOWER(COALESCE(dismissal_type, '')) NOT IN ('retired not out (hurt)', 'not out')
-                        THEN LOWER(dismissal_type)
+                        THEN CASE
+                            WHEN LOWER(dismissal_type) = 'leg before wicket' THEN 'lbw'
+                            WHEN LOWER(dismissal_type) = 'caught'
+                             AND {fld_id_expr} IS NOT NULL
+                             AND {fld_id_expr} = CAST(bowler_player_id AS VARCHAR) THEN 'caught and bowled'
+                            ELSE LOWER(dismissal_type)
+                        END
                         ELSE NULL
                     END AS wicket_kind,
                     CAST(out_player_id AS VARCHAR) AS player_out_id,
