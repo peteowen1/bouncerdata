@@ -7,47 +7,69 @@ dir.create("blog", showWarnings = FALSE)
 # kept as one vector so they cannot drift apart silently.
 min_balls_qualifying <- c(t20 = 100, odi = 300, test = 500)
 
-# Load player metadata (cricsheet names + cricinfo enrichment)
+# Load player metadata: native ESPN/Cricinfo player registry (preferred) +
+# legacy Cricsheet players.parquet fallback during transition so BOTH ESPN
+# numeric player IDs and any remaining Cricsheet hex IDs resolve cleanly.
+espn_players_path <- "source/espn_players.parquet"
 players_path <- "source/players.parquet"
 details_path <- "source/bouncer_player_details.parquet"
 
-# The player registry is REQUIRED, not best-effort.
-#
-# Its download step in build-blog-data.yml is continue-on-error, so a
-# transient GitHub Releases failure leaves this file absent. Warning and
-# carrying on published a live blog whose player column held raw UUIDs
-# instead of names, with a green workflow run and no signal that anything
-# had gone wrong. A missing registry now stops the build before the R2
-# upload step can run.
-if (!file.exists(players_path)) {
-  stop("Required source file missing: ", players_path, "\n",
-       "  The blog tables key on player names; without the registry every ",
-       "row would publish a raw player_id.\n",
-       "  Re-run the 'Download player metadata' step, or check the ",
-       "cricsheet release.")
+if (!file.exists(players_path) && !file.exists(espn_players_path)) {
+  stop("Required player registry missing: neither ", espn_players_path,
+       " nor ", players_path, " was found.")
 }
-players <- read_parquet(players_path) |>
-  select(player_id, player_name)
-cat(sprintf("Loaded player registry: %d players\n", nrow(players)))
+
+players_parts <- list()
+espn_details <- NULL
+if (file.exists(espn_players_path)) {
+  ep <- read_parquet(espn_players_path) |>
+    mutate(
+      player_id = as.character(player_id),
+      player_name = coalesce(display_name, full_name, player_id)
+    )
+  players_parts[["espn"]] <- ep |> select(player_id, player_name)
+  espn_details <- ep |>
+    transmute(
+      player_id = as.character(player_id),
+      country = as.character(country_team),
+      full_name = as.character(full_name),
+      dob = NA_character_,
+      batting_style = as.character(batting_style),
+      bowling_style = as.character(bowling_style)
+    )
+  cat(sprintf("Loaded ESPN player registry: %d players\n", nrow(ep)))
+}
+if (file.exists(players_path)) {
+  cp <- read_parquet(players_path) |>
+    mutate(player_id = as.character(player_id)) |>
+    select(player_id, player_name)
+  players_parts[["cricsheet"]] <- cp
+  cat(sprintf("Loaded legacy player registry: %d players\n", nrow(cp)))
+}
+players <- bind_rows(players_parts) |>
+  distinct(player_id, .keep_all = TRUE)
 if (nrow(players) == 0) {
-  stop("Player registry is empty: ", players_path)
+  stop("Combined player registry is empty.")
 }
 
 if (file.exists(details_path)) {
   details <- tryCatch({
     d <- read_parquet(details_path) |>
+      mutate(player_id = as.character(player_id)) |>
       select(player_id, country, full_name, dob, batting_style, bowling_style)
     cat(sprintf("Loaded player details: %d players (%d enriched)\n",
                 nrow(d), sum(!is.na(d$full_name))))
     d
   }, error = function(e) {
     warning("bouncer_player_details.parquet exists but failed to read (",
-            conditionMessage(e), ") — no enrichment")
+            conditionMessage(e), ") — falling back to ESPN details if available")
     NULL
   })
 } else {
-  warning("bouncer_player_details.parquet not found — no enrichment")
   details <- NULL
+}
+if (!is.null(espn_details)) {
+  details <- if (is.null(details)) espn_details else bind_rows(espn_details, details) |> distinct(player_id, .keep_all = TRUE)
 }
 
 # Build player metadata lookup (join players + details). `details` stays

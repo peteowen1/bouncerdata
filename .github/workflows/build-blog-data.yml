@@ -5,7 +5,7 @@ on:
   repository_dispatch:
     types: [predictions-complete]
   workflow_run:
-    workflows: ["Cricinfo Scrape"]
+    workflows: ["ESPN Daily Sync", "Cricinfo Scrape"]
     types: [completed]
 
 permissions:
@@ -84,7 +84,9 @@ jobs:
       - name: Download player registry (required)
         env:
           GH_TOKEN: ${{ secrets.WORKFLOW_PAT }}
-        run: gh release download cricsheet -p "players.parquet" -D source
+        run: |
+          gh release download espn-playbyplay -p "espn_players.parquet" -D source || true
+          gh release download cricsheet -p "players.parquet" -D source || true
 
       - name: Download player enrichment (optional)
         continue-on-error: true

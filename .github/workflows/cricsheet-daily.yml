@@ -1,15 +1,11 @@
-# Daily Cricsheet Data Sync
-#
-# Incremental sync that downloads only recently_added_7_json.zip (~1-5MB)
-# and merges new matches into existing parquet files.
-#
-# Runtime: ~5-15 min (incremental) | ~60 min (full rebuild)
+# RETIRED 2026-12-28: Scheduled daily Cricsheet sync disabled in favor of the
+# Akamai-free Cricinfo/ESPN pipeline (`espn-daily.yml` + `espn-playbyplay`
+# release). Manual `workflow_dispatch` is retained only for archival emergency
+# use and will be removed once the bouncer DuckDB cutover is complete.
 
-name: Cricsheet Daily Sync
+name: Cricsheet Daily Sync (Retired)
 
 on:
-  schedule:
-    - cron: '0 7 * * *'  # Daily at 7 AM UTC
   workflow_dispatch:
     inputs:
       force_full_rebuild:
