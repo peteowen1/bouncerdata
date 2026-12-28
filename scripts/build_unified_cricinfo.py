@@ -3,26 +3,47 @@
 Build Unified Cricinfo-Only Canonical Tables & Verify Parity Against Cricsheet.
 
 Combines:
-  - Tier 1: Akamai-free ESPN play-by-play bundles (`espn_balls_*.parquet` + `catalog_*.parquet`)
+  - Tier 1:  Akamai-free ESPN play-by-play bundles (`espn_balls_*.parquet` + `catalog_*.parquet`)
   - Tier 1b: Akamai-free ESPN summary metadata (`espn_matches.parquet`, `espn_squads.parquet`, `espn_players.parquet`)
-  - Tier 2: Playwright Cricinfo Hawkeye enrichment (`cricinfo.balls` / `cricinfo_balls_*.parquet`)
+  - Tier 2:  Playwright Cricinfo Hawkeye enrichment (`cricinfo.balls` in source DuckDB or `cricinfo_balls_*.parquet`)
 
-Produces canonical DuckDB views/tables in schema `cricinfo_unified` (or writes
-clean partitioned parquets) that carry 100% of Cricinfo's ball-by-ball history
-PLUS Hawkeye columns (`wagon_x`, `wagon_y`, `wagon_zone`, `pitch_line`,
-`pitch_length`, `shot_type`, `shot_control`, `win_probability`) wherever
-available, and runs an automated parity audit against `cricsheet.*` across all
-overlapping matches.
+Materializes canonical tables into schema `cricinfo_unified` (in a target DuckDB,
+defaulting to an isolated `espn_playbyplay/unified_cricinfo.duckdb` until cutover)
+that carry 100% of Cricinfo's ball-by-ball history PLUS Hawkeye tracking columns
+(`wagon_x`, `wagon_y`, `wagon_zone`, `pitch_line`, `pitch_length`, `shot_type`,
+`shot_control`, `predicted_score`, `win_probability`) wherever available.
 
 Usage:
+    # Parity check against cricsheet.*
     python scripts/build_unified_cricinfo.py --espn-dir espn_playbyplay/combined --duckdb bouncer.duckdb --verify-parity
+
+    # Build isolated unified Cricinfo DuckDB + run integrity checks
+    python scripts/build_unified_cricinfo.py --espn-dir espn_playbyplay/combined --duckdb bouncer.duckdb \
+        --materialize-db espn_playbyplay/unified_cricinfo.duckdb
 """
 
 import argparse
+import time
 from pathlib import Path
 import duckdb
 
-FORMAT_MAP = {
+# Bucket -> (canonical match_type, gender, team_type, max_innings, default_overs)
+BUCKET_META = {
+    "test_male":       ("Test", "male",   "international", 4, None),
+    "test_female":     ("Test", "female", "international", 4, None),
+    "odi_male":        ("ODI",  "male",   "international", 2, 50),
+    "odi_female":      ("ODI",  "female", "international", 2, 50),
+    "t20i_male":       ("IT20", "male",   "international", 2, 20),
+    "t20i_female":     ("IT20", "female", "international", 2, 20),
+    "t20_club_male":   ("T20",  "male",   "club",          2, 20),
+    "t20_club_female": ("T20",  "female", "club",          2, 20),
+    "od_club_male":    ("ODM",  "male",   "club",          2, 50),
+    "od_club_female":  ("ODM",  "female", "club",          2, 50),
+    "fc_male":         ("MDM",  "male",   "club",          4, None),
+    "fc_female":       ("MDM",  "female", "club",          4, None),
+}
+
+PARITY_MAP = {
     "test_male": (("Test",), "male"),
     "test_female": (("Test",), "female"),
     "odi_male": (("ODI",), "male"),
@@ -45,7 +66,7 @@ def verify_parity(espn_dir: Path, db_path: Path):
     print(f"{'Bucket':<18} {'Types':<10} {'ESPN':>6} {'Overlap':>7} {'Exact0b%':>9} {'<=2b%':>7} {'MedRunDiff':>11} {'WktDiff/M':>10}")
     print("-" * 88)
 
-    for fg, (mtypes, gender) in FORMAT_MAP.items():
+    for fg, (mtypes, gender) in PARITY_MAP.items():
         bp = espn_dir / f"espn_balls_{fg}.parquet"
         if not bp.exists():
             continue
@@ -95,15 +116,429 @@ def verify_parity(espn_dir: Path, db_path: Path):
     con.close()
 
 
+def materialize_unified(espn_dir: Path, source_db: Path | None, target_db: Path):
+    """Materialize unified Cricinfo-only canonical tables into target_db (schema `cricinfo_unified`)."""
+    t0 = time.time()
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    if target_db.exists():
+        target_db.unlink()
+
+    con = duckdb.connect(str(target_db))
+    con.execute("CREATE SCHEMA IF NOT EXISTS cricinfo_unified")
+
+    has_src = source_db is not None and source_db.exists()
+    if has_src:
+        con.execute(f"ATTACH '{source_db.as_posix()}' AS src_db (READ_ONLY)")
+
+    # 1. Discover available ESPN ball & catalog bundles
+    ball_selects = []
+    cat_selects = []
+    for fg, (mtype, gender, team_type, max_inn, def_overs) in BUCKET_META.items():
+        bp = espn_dir / f"espn_balls_{fg}.parquet"
+        if bp.exists():
+            cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{bp.as_posix()}')").fetchall()}
+            fld_id_expr = "CAST(fielder_player_id AS VARCHAR)" if "fielder_player_id" in cols else "CAST(NULL AS VARCHAR)"
+            fld_nm_expr = "CAST(fielder_name AS VARCHAR)" if "fielder_name" in cols else "CAST(NULL AS VARCHAR)"
+            fld_kp_expr = "CAST(fielder_is_keeper AS BOOLEAN)" if "fielder_is_keeper" in cols else "FALSE"
+            ball_selects.append(f"""
+                SELECT
+                    CAST(match_id AS VARCHAR) AS match_id,
+                    CAST(id AS VARCHAR) AS espn_ball_id,
+                    '{mtype}' AS match_type,
+                    '{gender}' AS gender,
+                    '{team_type}' AS team_type,
+                    CAST(innings_number AS INTEGER) AS innings,
+                    CAST(over_number AS INTEGER) - 1 AS over,
+                    CAST(ball_number AS INTEGER) AS ball,
+                    CAST(over_number AS INTEGER) AS over_number,
+                    CAST(sequence AS BIGINT) AS sequence,
+                    CAST(batting_team AS VARCHAR) AS batting_team,
+                    CAST(bowling_team AS VARCHAR) AS bowling_team,
+                    CAST(batsman_player_id AS VARCHAR) AS batter_id,
+                    CAST(batsman_name AS VARCHAR) AS batter_name,
+                    CAST(bowler_player_id AS VARCHAR) AS bowler_id,
+                    CAST(bowler_name AS VARCHAR) AS bowler_name,
+                    CAST(non_striker_player_id AS VARCHAR) AS non_striker_id,
+                    CAST(batsman_runs AS INTEGER) AS runs_batter,
+                    CAST(COALESCE(wides,0)+COALESCE(noballs,0)+COALESCE(byes,0)+COALESCE(legbyes,0) AS INTEGER) AS runs_extras,
+                    CAST(total_runs AS INTEGER) AS runs_total,
+                    CAST(COALESCE(is_four, FALSE) OR COALESCE(is_six, FALSE) AS BOOLEAN) AS is_boundary,
+                    CAST(COALESCE(is_four, FALSE) AS BOOLEAN) AS is_four,
+                    CAST(COALESCE(is_six, FALSE) AS BOOLEAN) AS is_six,
+                    CAST(COALESCE(wides, 0) AS INTEGER) AS wides,
+                    CAST(COALESCE(noballs, 0) AS INTEGER) AS noballs,
+                    CAST(COALESCE(byes, 0) AS INTEGER) AS byes,
+                    CAST(COALESCE(legbyes, 0) AS INTEGER) AS legbyes,
+                    0 AS penalty,
+                    CAST(
+                        COALESCE(is_wicket, FALSE)
+                        AND LOWER(COALESCE(dismissal_type, '')) NOT IN ('retired not out (hurt)', 'not out')
+                    AS BOOLEAN) AS is_wicket,
+                    CASE
+                        WHEN COALESCE(is_wicket, FALSE)
+                         AND LOWER(COALESCE(dismissal_type, '')) NOT IN ('retired not out (hurt)', 'not out')
+                        THEN LOWER(dismissal_type)
+                        ELSE NULL
+                    END AS wicket_kind,
+                    CAST(out_player_id AS VARCHAR) AS player_out_id,
+                    {fld_id_expr} AS fielder1_id,
+                    {fld_nm_expr} AS fielder1_name,
+                    {fld_kp_expr} AS fielder1_is_keeper,
+                    CAST(total_innings_runs AS INTEGER) AS total_runs,
+                    CAST(total_innings_wickets AS INTEGER) AS wickets_fallen,
+                    TRY_CAST(SPLIT_PART(CAST(ball_date AS VARCHAR), 'T', 1) AS DATE) AS ball_dt
+                FROM read_parquet('{bp.as_posix()}')
+            """)
+        cp = espn_dir / f"catalog_{fg}.parquet"
+        if cp.exists():
+            c_cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{cp.as_posix()}')").fetchall()}
+            ground_expr = "CAST(ground AS VARCHAR)" if "ground" in c_cols else "CAST(NULL AS VARCHAR)"
+            t1_expr = "CAST(team1 AS VARCHAR)" if "team1" in c_cols else "CAST(NULL AS VARCHAR)"
+            t2_expr = "CAST(team2 AS VARCHAR)" if "team2" in c_cols else "CAST(NULL AS VARCHAR)"
+            win_expr = "CAST(winner AS VARCHAR)" if "winner" in c_cols else "CAST(NULL AS VARCHAR)"
+            mnum_expr = "CAST(match_number AS VARCHAR)" if "match_number" in c_cols else "CAST(NULL AS VARCHAR)"
+            ev_expr = "CAST(series_name AS VARCHAR)" if "series_name" in c_cols else "CAST(NULL AS VARCHAR)"
+            sid_expr = "CAST(series_id AS VARCHAR)" if "series_id" in c_cols else "CAST(NULL AS VARCHAR)"
+            cat_selects.append(f"""
+                SELECT
+                    CAST(match_id AS VARCHAR) AS match_id,
+                    '{mtype}' AS match_type,
+                    '{gender}' AS gender,
+                    '{team_type}' AS team_type,
+                    {ground_expr} AS cat_venue,
+                    {t1_expr} AS cat_team1,
+                    {t2_expr} AS cat_team2,
+                    {win_expr} AS cat_winner,
+                    {mnum_expr} AS match_type_number,
+                    {ev_expr} AS cat_event_name,
+                    {sid_expr} AS cat_series_id
+                FROM read_parquet('{cp.as_posix()}')
+            """)
+
+    if not ball_selects:
+        raise RuntimeError(f"No espn_balls_*.parquet found in {espn_dir}")
+
+    print(f"Materializing {len(ball_selects)} ESPN ball buckets into {target_db}...")
+    con.execute("CREATE TEMP TABLE raw_espn_balls AS " + "\nUNION ALL\n".join(ball_selects))
+    if cat_selects:
+        con.execute("""
+            CREATE TEMP TABLE raw_catalog AS
+            SELECT * EXCLUDE (rn) FROM (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY match_id ORDER BY team_type DESC) AS rn
+                FROM (""" + "\nUNION ALL\n".join(cat_selects) + """)
+            ) WHERE rn = 1
+        """)
+    else:
+        con.execute("CREATE TEMP TABLE raw_catalog (match_id VARCHAR, match_type VARCHAR, gender VARCHAR, team_type VARCHAR, cat_venue VARCHAR, cat_team1 VARCHAR, cat_team2 VARCHAR, cat_winner VARCHAR, match_type_number VARCHAR, cat_event_name VARCHAR, cat_series_id VARCHAR)")
+
+    # 2. Load optional ESPN summary metadata (espn_matches / espn_squads / espn_players)
+    sm_path = espn_dir / "espn_matches.parquet"
+    if sm_path.exists():
+        con.execute(f"CREATE TEMP TABLE espn_sum_matches AS SELECT * FROM read_parquet('{sm_path.as_posix()}')")
+    else:
+        con.execute("""
+            CREATE TEMP TABLE espn_sum_matches (
+                match_id VARCHAR, series_id VARCHAR, series_name VARCHAR, season VARCHAR,
+                start_date VARCHAR, venue_name VARCHAR, city VARCHAR, country VARCHAR,
+                team1_name VARCHAR, team2_name VARCHAR, winner_team_name VARCHAR,
+                toss_winner VARCHAR, toss_decision VARCHAR, status_desc VARCHAR,
+                umpire1 VARCHAR, umpire2 VARCHAR, tv_umpire VARCHAR, match_referee VARCHAR,
+                potm_player_id VARCHAR
+            )
+        """)
+
+    # 3. Build Hawkeye lookup from source DuckDB `cricinfo.balls` (if attached)
+    if has_src:
+        con.execute("""
+            CREATE TEMP TABLE hawkeye_balls AS
+            SELECT * EXCLUDE (rn) FROM (
+                SELECT
+                    CAST(match_id AS VARCHAR) AS match_id,
+                    CAST(innings_number AS INTEGER) AS innings,
+                    CAST(over_number AS INTEGER) AS over_number,
+                    CAST(ball_number AS INTEGER) AS ball,
+                    wagon_x, wagon_y, wagon_zone,
+                    pitch_line, pitch_length, shot_type, shot_control,
+                    predicted_score, win_probability,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY CAST(match_id AS VARCHAR), innings_number, over_number, ball_number
+                        ORDER BY (CASE WHEN wagon_x IS NOT NULL THEN 0 ELSE 1 END), id
+                    ) AS rn
+                FROM src_db.cricinfo.balls
+            ) WHERE rn = 1
+        """)
+        con.execute("""
+            CREATE TEMP TABLE src_cricinfo_matches AS
+            SELECT DISTINCT
+                CAST(match_id AS VARCHAR) AS match_id,
+                CAST(series_id AS VARCHAR) AS series_id,
+                series_name, ground_name, city_name, country_name,
+                CAST(start_date AS VARCHAR) AS start_date,
+                team1_name, team2_name, status_text,
+                umpire1_name, umpire2_name, tv_umpire_name, match_referee_name,
+                CAST(potm_player_id AS VARCHAR) AS potm_player_id
+            FROM src_db.cricinfo.matches
+        """)
+        con.execute("""
+            CREATE TEMP TABLE src_fixtures AS
+            SELECT * EXCLUDE (rn) FROM (
+                SELECT
+                    CAST(match_id AS VARCHAR) AS match_id,
+                    CAST(series_id AS VARCHAR) AS series_id,
+                    series_name,
+                    SUBSTR(CAST(start_date AS VARCHAR), 1, 10) AS fix_date,
+                    ROW_NUMBER() OVER (PARTITION BY CAST(match_id AS VARCHAR) ORDER BY start_date DESC) AS rn
+                FROM src_db.cricinfo.fixtures
+            ) WHERE rn = 1
+        """)
+    else:
+        con.execute("CREATE TEMP TABLE hawkeye_balls (match_id VARCHAR, innings INTEGER, over_number INTEGER, ball INTEGER, wagon_x DOUBLE, wagon_y DOUBLE, wagon_zone INTEGER, pitch_line VARCHAR, pitch_length VARCHAR, shot_type VARCHAR, shot_control INTEGER, predicted_score DOUBLE, win_probability DOUBLE)")
+        con.execute("CREATE TEMP TABLE src_cricinfo_matches (match_id VARCHAR, series_id VARCHAR, series_name VARCHAR, ground_name VARCHAR, city_name VARCHAR, country_name VARCHAR, start_date VARCHAR, team1_name VARCHAR, team2_name VARCHAR, status_text VARCHAR, umpire1_name VARCHAR, umpire2_name VARCHAR, tv_umpire_name VARCHAR, match_referee_name VARCHAR, potm_player_id VARCHAR)")
+        con.execute("CREATE TEMP TABLE src_fixtures (match_id VARCHAR, series_id VARCHAR, series_name VARCHAR, fix_date VARCHAR)")
+
+    # 4. Deduplicate matches across buckets (prefer international bucket over club if any overlap)
+    con.execute("""
+        CREATE TEMP TABLE match_dedup AS
+        SELECT * EXCLUDE (rn) FROM (
+            SELECT
+                match_id, match_type, gender, team_type,
+                MIN(ball_dt) AS min_ball_dt,
+                MIN(batting_team) AS b_team1,
+                MAX(batting_team) AS b_team2,
+                COUNT(*) AS n_balls,
+                ROW_NUMBER() OVER (
+                    PARTITION BY match_id
+                    ORDER BY (CASE WHEN team_type = 'international' THEN 0 ELSE 1 END), COUNT(*) DESC
+                ) AS rn
+            FROM raw_espn_balls
+            GROUP BY match_id, match_type, gender, team_type
+        ) WHERE rn = 1
+    """)
+
+    # 5. Materialize `cricinfo_unified.matches`
+    con.execute("""
+        CREATE TABLE cricinfo_unified.matches AS
+        WITH hw_m AS (SELECT DISTINCT match_id FROM hawkeye_balls)
+        SELECT
+            md.match_id,
+            CAST(EXTRACT(YEAR FROM COALESCE(TRY_CAST(sm.start_date AS DATE), TRY_CAST(SUBSTR(cm.start_date, 1, 10) AS DATE), TRY_CAST(fx.fix_date AS DATE), md.min_ball_dt)) AS VARCHAR) AS season,
+            md.match_type,
+            rc.match_type_number,
+            COALESCE(TRY_CAST(sm.start_date AS DATE), TRY_CAST(SUBSTR(cm.start_date, 1, 10) AS DATE), TRY_CAST(fx.fix_date AS DATE), md.min_ball_dt) AS match_date,
+            COALESCE(sm.venue_name, cm.ground_name, rc.cat_venue) AS venue,
+            COALESCE(sm.city, cm.city_name) AS city,
+            COALESCE(sm.country, cm.country_name) AS country,
+            md.gender,
+            md.team_type,
+            COALESCE(sm.team1_name, cm.team1_name, rc.cat_team1, md.b_team1) AS team1,
+            COALESCE(sm.team2_name, cm.team2_name, rc.cat_team2, md.b_team2) AS team2,
+            6 AS balls_per_over,
+            CASE WHEN md.match_type IN ('T20', 'IT20') THEN 20 WHEN md.match_type IN ('ODI', 'ODM') THEN 50 ELSE NULL END AS overs_per_innings,
+            sm.toss_winner,
+            sm.toss_decision,
+            COALESCE(sm.status_desc, cm.status_text, rc.cat_winner) AS outcome_type,
+            COALESCE(sm.winner_team_name, CASE WHEN LOWER(COALESCE(rc.cat_winner, '')) NOT IN ('', 'drawn', 'draw', 'tied', 'tie', 'abandoned', 'no result') THEN rc.cat_winner ELSE NULL END) AS outcome_winner,
+            COALESCE(sm.umpire1, cm.umpire1_name) AS umpire1,
+            COALESCE(sm.umpire2, cm.umpire2_name) AS umpire2,
+            COALESCE(sm.tv_umpire, cm.tv_umpire_name) AS tv_umpire,
+            COALESCE(sm.match_referee, cm.match_referee_name) AS referee,
+            COALESCE(sm.potm_player_id, cm.potm_player_id) AS player_of_match_id,
+            COALESCE(sm.series_name, cm.series_name, fx.series_name, rc.cat_event_name, md.match_type) AS event_name,
+            COALESCE(sm.series_id, cm.series_id, fx.series_id, rc.cat_series_id) AS series_id,
+            (hw_m.match_id IS NOT NULL) AS has_hawkeye,
+            md.n_balls
+        FROM match_dedup md
+        LEFT JOIN raw_catalog rc ON rc.match_id = md.match_id
+        LEFT JOIN espn_sum_matches sm ON sm.match_id = md.match_id
+        LEFT JOIN src_cricinfo_matches cm ON cm.match_id = md.match_id
+        LEFT JOIN src_fixtures fx ON fx.match_id = md.match_id
+        LEFT JOIN hw_m ON hw_m.match_id = md.match_id
+    """)
+
+    # 6. Materialize `cricinfo_unified.deliveries` (canonical delivery_id + Hawkeye LEFT JOIN + is_free_hit)
+    con.execute("""
+        CREATE TABLE cricinfo_unified.deliveries AS
+        WITH dedup_balls AS (
+            SELECT
+                b.*,
+                ROW_NUMBER() OVER (PARTITION BY b.match_id, b.espn_ball_id ORDER BY b.sequence) AS rn_id
+            FROM raw_espn_balls b
+            JOIN match_dedup md
+              ON md.match_id = b.match_id
+             AND md.match_type = b.match_type
+             AND md.gender = b.gender
+        ),
+        ordered AS (
+            SELECT
+                d.*,
+                LAG(d.noballs, 1, 0) OVER (
+                    PARTITION BY d.match_id, d.innings
+                    ORDER BY d.sequence, d.over_number, d.ball
+                ) AS prev_noballs,
+                ROW_NUMBER() OVER (
+                    PARTITION BY d.match_id, d.batting_team, d.innings, d.over, d.ball
+                    ORDER BY d.sequence, d.espn_ball_id
+                ) AS dup_slot
+            FROM dedup_balls d
+            WHERE d.rn_id = 1
+        )
+        SELECT
+            CASE
+                WHEN o.dup_slot = 1 THEN
+                    o.match_id || '_' || COALESCE(o.batting_team, 'UNK') || '_' ||
+                    CAST(o.innings AS VARCHAR) || '_' ||
+                    LPAD(CAST(GREATEST(o.over, 0) AS VARCHAR), 3, '0') || '_' ||
+                    LPAD(CAST(GREATEST(o.ball, 0) AS VARCHAR), 2, '0')
+                ELSE
+                    o.match_id || '_' || COALESCE(o.batting_team, 'UNK') || '_' ||
+                    CAST(o.innings AS VARCHAR) || '_' ||
+                    LPAD(CAST(GREATEST(o.over, 0) AS VARCHAR), 3, '0') || '_' ||
+                    LPAD(CAST(GREATEST(o.ball, 0) AS VARCHAR), 2, '0') || '_' || CAST(o.dup_slot AS VARCHAR)
+            END AS delivery_id,
+            o.match_id,
+            m.season,
+            m.match_type,
+            m.match_date,
+            m.venue,
+            m.city,
+            m.gender,
+            o.batting_team,
+            o.bowling_team,
+            o.innings,
+            o.over,
+            o.ball,
+            CAST(o.over AS DOUBLE) + CAST(o.ball AS DOUBLE) / 10.0 AS over_ball,
+            o.batter_id,
+            o.bowler_id,
+            o.non_striker_id,
+            o.runs_batter,
+            o.runs_extras,
+            o.runs_total,
+            o.is_boundary,
+            o.is_four,
+            o.is_six,
+            o.wides,
+            o.noballs,
+            o.byes,
+            o.legbyes,
+            o.penalty,
+            o.is_wicket,
+            o.wicket_kind,
+            o.player_out_id,
+            o.fielder1_id,
+            CAST(NULL AS VARCHAR) AS fielder2_id,
+            FALSE AS fielder1_is_sub,
+            FALSE AS fielder2_is_sub,
+            o.total_runs,
+            o.wickets_fallen,
+            CAST((o.prev_noballs > 0 AND m.match_type IN ('T20', 'IT20', 'ODI', 'ODM')) AS BOOLEAN) AS is_free_hit,
+            -- Tier 2 Hawkeye enrichment (NULL where match has no Hawkeye)
+            hw.wagon_x,
+            hw.wagon_y,
+            hw.wagon_zone,
+            hw.pitch_line,
+            hw.pitch_length,
+            hw.shot_type,
+            hw.shot_control,
+            hw.predicted_score,
+            hw.win_probability
+        FROM ordered o
+        JOIN cricinfo_unified.matches m ON m.match_id = o.match_id
+        LEFT JOIN hawkeye_balls hw
+          ON hw.match_id = o.match_id
+         AND hw.innings = o.innings
+         AND hw.over_number = o.over_number
+         AND hw.ball = o.ball
+    """)
+
+    # 7. Materialize `cricinfo_unified.players` (native ESPN player IDs + summary styles)
+    sp_path = espn_dir / "espn_players.parquet"
+    if sp_path.exists():
+        con.execute(f"CREATE TEMP TABLE espn_sum_players AS SELECT * FROM read_parquet('{sp_path.as_posix()}')")
+    else:
+        con.execute("CREATE TEMP TABLE espn_sum_players (player_id VARCHAR, full_name VARCHAR, display_name VARCHAR, short_name VARCHAR, batting_style VARCHAR, bowling_style VARCHAR, country_team VARCHAR)")
+
+    con.execute("""
+        CREATE TABLE cricinfo_unified.players AS
+        WITH from_balls AS (
+            SELECT batter_id AS player_id, ANY_VALUE(batter_name) AS ball_name, ANY_VALUE(batting_team) AS ball_team
+            FROM raw_espn_balls WHERE batter_id IS NOT NULL GROUP BY 1
+            UNION ALL
+            SELECT bowler_id AS player_id, ANY_VALUE(bowler_name) AS ball_name, ANY_VALUE(bowling_team) AS ball_team
+            FROM raw_espn_balls WHERE bowler_id IS NOT NULL GROUP BY 1
+        ),
+        dedup_b AS (
+            SELECT player_id, ANY_VALUE(ball_name) AS ball_name, ANY_VALUE(ball_team) AS ball_team
+            FROM from_balls GROUP BY 1
+        )
+        SELECT
+            COALESCE(sp.player_id, db.player_id) AS player_id,
+            COALESCE(sp.display_name, sp.full_name, db.ball_name) AS player_name,
+            COALESCE(sp.full_name, db.ball_name) AS full_name,
+            COALESCE(sp.country_team, db.ball_team) AS country,
+            sp.batting_style,
+            sp.bowling_style
+        FROM dedup_b db
+        FULL OUTER JOIN espn_sum_players sp ON sp.player_id = db.player_id
+        WHERE COALESCE(sp.player_id, db.player_id) IS NOT NULL
+    """)
+
+    # 8. Materialize `cricinfo_unified.squads` (if espn_squads.parquet exists)
+    sq_path = espn_dir / "espn_squads.parquet"
+    if sq_path.exists():
+        con.execute(f"CREATE TABLE cricinfo_unified.squads AS SELECT * FROM read_parquet('{sq_path.as_posix()}')")
+    else:
+        con.execute("CREATE TABLE cricinfo_unified.squads (match_id VARCHAR, team_id VARCHAR, team_name VARCHAR, player_id VARCHAR, player_name VARCHAR, short_name VARCHAR, is_captain BOOLEAN, is_keeper BOOLEAN, is_starter BOOLEAN, batting_order_hint INTEGER)")
+
+    # 9. Automated Integrity Assertions (real verification!)
+    print("\n================ UNIFIED CRICINFO INTEGRITY AUDIT ================")
+    m_cnt, m_null_dt, m_hw = con.execute("""
+        SELECT COUNT(*), SUM(CASE WHEN match_date IS NULL THEN 1 ELSE 0 END),
+               SUM(CASE WHEN has_hawkeye THEN 1 ELSE 0 END)
+        FROM cricinfo_unified.matches
+    """).fetchone()
+    d_cnt, d_uniq, d_hw = con.execute("""
+        SELECT COUNT(*), COUNT(DISTINCT delivery_id),
+               SUM(CASE WHEN wagon_x IS NOT NULL OR pitch_line IS NOT NULL THEN 1 ELSE 0 END)
+        FROM cricinfo_unified.deliveries
+    """).fetchone()
+    p_cnt, p_null_nm = con.execute("""
+        SELECT COUNT(*), SUM(CASE WHEN player_name IS NULL OR player_name = '' THEN 1 ELSE 0 END)
+        FROM cricinfo_unified.players
+    """).fetchone()
+    print(f"Matches:    {m_cnt:>8,} (null match_date={m_null_dt:,}, with Hawkeye={m_hw:,})")
+    print(f"Deliveries: {d_cnt:>8,} (unique delivery_id={d_uniq:,}, with Hawkeye coords={d_hw:,})")
+    print(f"Players:    {p_cnt:>8,} (unnamed={p_null_nm:,})")
+    assert d_cnt == d_uniq, f"Duplicate delivery_id found: {d_cnt} != {d_uniq}!"
+
+    print("\nBreakdown by match_type & gender:")
+    for r in con.execute("""
+        SELECT match_type, gender, COUNT(*) AS matches, SUM(n_balls) AS balls,
+               SUM(CASE WHEN has_hawkeye THEN 1 ELSE 0 END) AS hw_matches,
+               MIN(match_date) AS d_min, MAX(match_date) AS d_max
+        FROM cricinfo_unified.matches
+        GROUP BY 1, 2 ORDER BY 1, 2
+    """).fetchall():
+        print(f"  {r[0]:<5} {r[1]:<7} matches={r[2]:>6,}  balls={r[3]:>9,}  hawkeye={r[4]:>5,}  span={r[5]}..{r[6]}")
+
+    con.close()
+    print(f"\nMaterialized cleanly to {target_db} in {time.time() - t0:.1f}s.")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Build & verify unified Cricinfo-only corpus")
     ap.add_argument("--espn-dir", default="espn_playbyplay/combined", help="Directory containing espn_balls_*.parquet")
-    ap.add_argument("--duckdb", default="bouncer.duckdb", help="Path to bouncer.duckdb")
+    ap.add_argument("--duckdb", default="bouncer.duckdb", help="Path to existing bouncer.duckdb (read-only)")
     ap.add_argument("--verify-parity", action="store_true", help="Run parity audit against cricsheet.*")
+    ap.add_argument("--materialize-db", default=None, help="Output DuckDB path to materialize cricinfo_unified.* tables")
     args = ap.parse_args()
 
+    espn_dir = Path(args.espn_dir)
+    src_db = Path(args.duckdb) if args.duckdb else None
     if args.verify_parity:
-        verify_parity(Path(args.espn_dir), Path(args.duckdb))
+        verify_parity(espn_dir, src_db)
+    if args.materialize_db:
+        materialize_unified(espn_dir, src_db, Path(args.materialize_db))
 
 
 if __name__ == "__main__":
