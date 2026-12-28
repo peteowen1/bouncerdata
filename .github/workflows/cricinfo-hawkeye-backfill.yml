@@ -20,14 +20,10 @@ on:
         required: true
         type: string
       format:
-        description: 'Target format bucket (t20i, odi, test)'
-        required: true
-        default: 't20i'
-        type: choice
-        options:
-          - t20i
-          - odi
-          - test
+        description: 'Optional format filter (t20i, odi, test, or leave empty for all formats)'
+        required: false
+        default: ''
+        type: string
       shards:
         description: 'Number of parallel shards (1-10)'
         required: true
@@ -110,13 +106,18 @@ jobs:
             gh release download cricinfo -p "cricinfo_balls_${fg}.parquet" -D cricinfo/combined || true
           done
       - name: Scrape Hawkeye shard ${{ matrix.idx }} (${{ matrix.series }})
+        env:
+          SERIES_CSV: ${{ matrix.series }}
+          FMT_FILTER: ${{ inputs.format }}
+          MAX_M: ${{ inputs.max_matches }}
         run: |
+          SERIES_SPACE=$(echo "$SERIES_CSV" | tr ',' ' ' | tr -s ' ')
+          ARGS="--output-dir cricinfo --scan-parquets --max-matches $MAX_M --series $SERIES_SPACE"
+          if [ -n "$FMT_FILTER" ]; then
+            ARGS="$ARGS --format $FMT_FILTER"
+          fi
           xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
-            python scripts/cricinfo_scraper.py \
-              --series-ids "${{ matrix.series }}" \
-              --format "${{ inputs.format }}" \
-              --max-matches "${{ inputs.max_matches }}" \
-              --headed
+            python scripts/cricinfo_scraper.py $ARGS
       - name: Upload shard parquets
         if: always()
         uses: actions/upload-artifact@v4
