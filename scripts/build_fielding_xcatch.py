@@ -46,6 +46,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from scipy.optimize import minimize
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import SplineTransformer
 
 BUCKETS = [
     ("espn_balls_t20_club_male.parquet",   "T20",  "male"),
@@ -308,13 +310,20 @@ def extract_from_espn(espn_dir: Path, unified_db: Path | None = None):
     """Extract candidate fielding events, direct stumpings/run-outs, and player exposure from ESPN bundles."""
     con = duckdb.connect()
     player_meta: dict[str, tuple[str, str, str]] = {}  # pid -> (display_name, full_name, country)
+    bowler_spin_acc: dict[str, list[float]] = defaultdict(list)
+
+    def _record_spin(nm: str | None, bstyle: str | None):
+        if nm and bstyle:
+            v = 1.0 if re.search(r"spin|break|orthodox|chinaman|slow|googly", str(bstyle), re.I) else 0.0
+            bowler_spin_acc[str(nm)].append(v)
 
     if unified_db and unified_db.exists():
         con.execute(f"ATTACH '{unified_db.as_posix()}' AS u (READ_ONLY)")
-        for pid, pname, fname, country in con.execute(
-            "SELECT CAST(player_id AS VARCHAR), player_name, full_name, country FROM u.cricinfo_unified.players"
+        for pid, pname, fname, country, bstyle in con.execute(
+            "SELECT CAST(player_id AS VARCHAR), player_name, full_name, country, bowling_style FROM u.cricinfo_unified.players"
         ).fetchall():
             player_meta[pid] = (pname or fname or pid, fname or pname or pid, country or "")
+            _record_spin(pname or fname, bstyle)
         squads_by_mt = defaultdict(dict)
         for mid, tname, pid, pname, sname, isk in con.execute(
             "SELECT CAST(match_id AS VARCHAR), team_name, CAST(player_id AS VARCHAR), player_name, short_name, COALESCE(is_keeper, FALSE) FROM u.cricinfo_unified.squads"
@@ -324,10 +333,11 @@ def extract_from_espn(espn_dir: Path, unified_db: Path | None = None):
     else:
         sp = espn_dir / "espn_players.parquet"
         if sp.exists():
-            for pid, dname, fname, ctry in con.execute(
-                f"SELECT CAST(player_id AS VARCHAR), display_name, full_name, country_team FROM read_parquet('{sp.as_posix()}')"
+            for pid, dname, fname, ctry, bstyle in con.execute(
+                f"SELECT CAST(player_id AS VARCHAR), display_name, full_name, country_team, bowling_style FROM read_parquet('{sp.as_posix()}')"
             ).fetchall():
                 player_meta[pid] = (dname or fname or pid, fname or dname or pid, ctry or "")
+                _record_spin(dname or fname, bstyle)
         squads_by_mt = defaultdict(dict)
         sq = espn_dir / "espn_squads.parquet"
         if sq.exists():
@@ -337,10 +347,12 @@ def extract_from_espn(espn_dir: Path, unified_db: Path | None = None):
                 if mid and tname and pid:
                     squads_by_mt[(mid, tname)][pid] = [pname or sname or pid, sname or pname or pid, bool(isk)]
 
+    bowler_spin_map = {nm: float(np.mean(vs)) for nm, vs in bowler_spin_acc.items()}
     candidates = []
     direct_events = []
     # Exposure accumulators: (pid, fmt, gnd) -> [name, rich_matches_set, rich_balls, wk_matches_set, wk_balls, wk_byes, last_date]
     exp_acc: dict[tuple[str, str, str], list] = {}
+    match_exp_acc: dict[tuple[str, str, str, str], list] = {}  # (mid, pid, fmt, gnd) -> [is_wk, balls, byes]
 
     def add_exp(pid: str, pname: str, fmt: str, gnd: str, mid: str, balls: int, is_wk: bool, byes: int, mdate: str):
         k = (pid, fmt, gnd)
@@ -356,6 +368,14 @@ def extract_from_espn(espn_dir: Path, unified_db: Path | None = None):
             rec[5] += byes
         if mdate > rec[6]:
             rec[6] = mdate
+        mk = (mid, pid, fmt, gnd)
+        mrec = match_exp_acc.get(mk)
+        if mrec is None:
+            match_exp_acc[mk] = [bool(is_wk), balls, byes]
+        else:
+            mrec[0] = mrec[0] or bool(is_wk)
+            mrec[1] += balls
+            mrec[2] += byes
 
     for fn, fmt, gnd in BUCKETS:
         bp = espn_dir / fn
@@ -527,7 +547,7 @@ def extract_from_espn(espn_dir: Path, unified_db: Path | None = None):
                             sha = ball_sha("T1_catch", mid, int(inn or 0), int(ov or 0), int(bl or 0), f1_pid, comm_snippet)
                             candidates.append({
                                 "sha": sha, "track": "T1_catch", "regex_event": "catch",
-                                "format": fmt, "gender": gnd, "match_id": mid,
+                                "format": fmt, "gender": gnd, "match_id": mid, "over": int(ov or 0),
                                 "player_id": f1_pid, "player_name": f1_nm, "bowler_name": bwl_nm or "", "is_wk": bool(is_k_final),
                                 "runs": int(runs), "comm": comm_snippet, "xi_compact": "",
                             })
@@ -598,7 +618,7 @@ def extract_from_espn(espn_dir: Path, unified_db: Path | None = None):
             sha = ball_sha(track, mid, int(inn or 0), int(ov or 0), int(bl or 0), f1_pid, comm_snippet)
             candidates.append({
                 "sha": sha, "track": track, "regex_event": ev_type,
-                "format": fmt, "gender": gnd, "match_id": mid,
+                "format": fmt, "gender": gnd, "match_id": mid, "over": int(ov or 0),
                 "player_id": f1_pid, "player_name": f1_nm, "bowler_name": bwl_nm or "", "is_wk": bool(is_k_final),
                 "runs": int(runs), "comm": comm_snippet, "xi_compact": xi_compact,
             })
@@ -614,7 +634,14 @@ def extract_from_espn(espn_dir: Path, unified_db: Path | None = None):
         }
         for (pid, fmt, gnd), rec in exp_acc.items()
     ]
-    return pd.DataFrame(candidates), pd.DataFrame(direct_events), pd.DataFrame(exp_rows), player_meta
+    match_exp_rows = [
+        {
+            "match_id": mid, "player_id": pid, "format": fmt, "gender": gnd,
+            "is_wk": mrec[0], "balls": mrec[1], "byes": mrec[2],
+        }
+        for (mid, pid, fmt, gnd), mrec in match_exp_acc.items()
+    ]
+    return pd.DataFrame(candidates), pd.DataFrame(direct_events), pd.DataFrame(exp_rows), pd.DataFrame(match_exp_rows), player_meta, bowler_spin_map
 
 
 def score_new_with_decision2(new_df: pd.DataFrame, max_spend_usd: float = 2.0, workers: int = 24) -> pd.DataFrame:
@@ -729,22 +756,62 @@ def fit_monotone_logistic(x, y):
     return res.x
 
 
-def fit_and_export_ratings(df: pd.DataFrame, direct: pd.DataFrame, ex: pd.DataFrame, player_meta: dict, out_path: Path):
-    """Fit monotone xCatch curves and write SNAPPY fielding-ratings.parquet."""
+def fit_xcatch_v2(chances: pd.DataFrame, comm_map: dict[str, str], bowler_spin_map: dict[str, float]) -> np.ndarray:
+    """Strictly outcome-blind xCatch v2: smooth d2_diff spline + structural position + pace/spin + phase."""
+    ch = chances.copy()
+    comm = ch["sha"].map(comm_map).fillna("").astype(str)
+    # Structural fielding positions ONLY (zero outcome-biased words like sitter/dolly/blinder/dive)
+    pos_slip = comm.str.contains(r"\b(?:first|second|third|fourth|leg)?\s*slip\b|\bgully\b", case=False, regex=True).astype(float).values
+    pos_close = comm.str.contains(r"\b(?:short\s+leg|silly\s+point|silly\s+mid|forward\s+short\s+leg|bat.?pad)\b", case=False, regex=True).astype(float).values
+    pos_deep = comm.str.contains(r"\b(?:deep|long.?on|long.?off|boundary|rope|cow\s+corner|sweeper|third\s+man|fine\s+leg)\b", case=False, regex=True).astype(float).values
+    pos_ring = comm.str.contains(r"\b(?:cover|point|mid.?off|mid.?on|midwicket|mid.?wicket|square\s+leg|extra\s+cover)\b", case=False, regex=True).astype(float).values
+    is_spin = ch["bowler_name"].map(bowler_spin_map).fillna(0.35).astype(float).values if "bowler_name" in ch.columns else np.full(len(ch), 0.35)
+    ov = ch["over"].fillna(10.0).astype(float).values if "over" in ch.columns else np.full(len(ch), 10.0)
+    fmt_s = ch["format"].astype(str)
+    is_pp = (((fmt_s == "T20") & (ov <= 6)) | ((fmt_s == "ODI") & (ov <= 10))).astype(float).values
+    is_death = (((fmt_s == "T20") & (ov >= 16)) | ((fmt_s == "ODI") & (ov >= 41))).astype(float).values
+    is_new_ball = ((fmt_s == "Test") & ((ov % 80) <= 20)).astype(float).values
+
+    diff_val = ch["d2_diff"].fillna(0.0).clip(0.0, 3.0).values.reshape(-1, 1)
+    spl = SplineTransformer(n_knots=5, degree=2, include_bias=False)
+    diff_spl = spl.fit_transform(diff_val)
+    is_odi = (fmt_s == "ODI").astype(float).values
+    is_test = (fmt_s == "Test").astype(float).values
+    is_fem = (ch["gender"].astype(str) == "female").astype(float).values
+    is_wk = ch["is_wk"].astype(bool).astype(float).values
+    d1 = diff_val[:, 0]
+
+    X = np.column_stack([
+        diff_spl,
+        is_odi, is_test, is_fem, is_wk,
+        d1 * is_wk, d1 * is_odi, d1 * is_test, d1 * is_fem,
+        pos_slip, pos_close, pos_deep, pos_ring,
+        is_spin, is_pp, is_death, is_new_ball,
+    ])
+    y = ch["caught"].values.astype(int)
+    lr = LogisticRegression(C=1.0, max_iter=500)
+    lr.fit(X, y)
+    return lr.predict_proba(X)[:, 1]
+
+
+def fit_and_export_ratings(
+    df: pd.DataFrame,
+    direct: pd.DataFrame,
+    ex: pd.DataFrame,
+    player_meta: dict,
+    out_path: Path,
+    comm_map: dict[str, str] | None = None,
+    bowler_spin_map: dict[str, float] | None = None,
+    match_exp_df: pd.DataFrame | None = None,
+    out_match_raa: Path | None = None,
+):
+    """Fit outcome-blind xCatch v2 curves and write SNAPPY fielding-ratings.parquet + optional per-match RAA."""
     df = df.drop_duplicates(subset=["sha"], keep="last").reset_index(drop=True)
     chances = df[df["d2_event"].isin(["catch_taken", "dropped_catch", "half_chance"])].copy()
     chances["caught"] = (chances["d2_event"] == "catch_taken").astype(float)
-    chances["xcatch"] = np.nan
-
-    for (fmt, gnd, wk), idx in chances.groupby(["format", "gender", "is_wk"]).groups.items():
-        sub = chances.loc[idx]
-        pool = sub if len(sub) >= 80 else chances[(chances["format"] == fmt) & (chances["is_wk"] == wk)]
-        a, lb = fit_monotone_logistic(pool["d2_diff"], pool["caught"])
-        z = np.clip(a - math.exp(lb) * sub["d2_diff"].values, -20, 20)
-        chances.loc[idx, "xcatch"] = 1.0 / (1.0 + np.exp(-z))
-
+    chances["xcatch"] = fit_xcatch_v2(chances, comm_map or {}, bowler_spin_map or {})
     chances["c_minus_xc"] = chances["caught"] - chances["xcatch"]
-    print(f"xCatch fitted across {len(chances):,} chances (mean C - xC = {chances['c_minus_xc'].mean():+.6f})")
+    print(f"xCatch v2 fitted across {len(chances):,} chances (mean C - xC = {chances['c_minus_xc'].mean():+.6f})")
 
     df["exact_ground_runs"] = 0.0
     m_save = df["d2_event"] == "boundary_save"
@@ -752,6 +819,62 @@ def fit_and_export_ratings(df: pd.DataFrame, direct: pd.DataFrame, ex: pd.DataFr
     df.loc[m_save, "exact_ground_runs"] = df.loc[m_save, "d2_runs"].map(RUNS_MAP).fillna(1.5).clip(lower=0.5)
     df.loc[m_err, "exact_ground_runs"] = df.loc[m_err, "d2_runs"].map(RUNS_MAP).fillna(-1.0).clip(upper=-0.5)
     df = df.merge(chances[["sha", "caught", "xcatch", "c_minus_xc"]], on="sha", how="left")
+
+    # Optional per-match player fielding RAA export for bouncer's core field_rating / BOUNCER composite
+    if out_match_raa is not None and match_exp_df is not None and not match_exp_df.empty:
+        dm = df.copy()
+        dm["lam"] = dm["format"].map(LAMBDA_FMT).fillna(15.0)
+        dm["xcatch_raa"] = dm["c_minus_xc"].fillna(0.0) * 0.70 * dm["lam"]
+        dm["mst_raa"] = np.where(dm["d2_event"] == "missed_stumping", -0.60 * dm["lam"], 0.0)
+        dm["is_c"] = (dm["d2_event"] == "catch_taken").astype(int)
+        m_ev = dm.groupby(["match_id", "player_id", "format", "gender"], as_index=False).agg(
+            catches=("is_c", "sum"),
+            xcatch_raa=("xcatch_raa", "sum"),
+            mst_raa=("mst_raa", "sum"),
+            ground_runs=("exact_ground_runs", "sum"),
+        )
+        if not direct.empty:
+            dd = direct.copy()
+            dd["lam"] = dd["format"].map(LAMBDA_FMT).fillna(15.0)
+            dd["st_raa"] = np.where(dd["event_type"] == "stumping", 0.30 * dd["lam"], 0.0)
+            dd["ro_raa"] = np.where(dd["event_type"] == "run_out", 0.50 * dd["lam"] * dd["credit_weight"], 0.0)
+            m_dir = dd.groupby(["match_id", "player_id", "format", "gender"], as_index=False).agg(
+                st_raa=("st_raa", "sum"), ro_raa=("ro_raa", "sum")
+            )
+        else:
+            m_dir = pd.DataFrame(columns=["match_id", "player_id", "format", "gender", "st_raa", "ro_raa"])
+
+        m_out = match_exp_df.merge(m_ev, on=["match_id", "player_id", "format", "gender"], how="left").merge(
+            m_dir, on=["match_id", "player_id", "format", "gender"], how="left"
+        )
+        for c in ("catches", "xcatch_raa", "mst_raa", "ground_runs", "st_raa", "ro_raa"):
+            m_out[c] = m_out[c].fillna(0.0)
+
+        # Center role baselines (byes for keepers, catch-range for outfielders, ground+RO for each role) per (format, gender, is_wk)
+        m_parts = []
+        for (fmt, gnd, wk), grp in m_out.groupby(["format", "gender", "is_wk"]):
+            g = grp.copy()
+            lam = LAMBDA_FMT.get(fmt, 15.0)
+            tb = max(1.0, float(g["balls"].sum()))
+            raw_g = g["ground_runs"] + g["ro_raa"]
+            g_ctr = raw_g - g["balls"] * (float(raw_g.sum()) / tb)
+            if wk:
+                byes_ctr = (g["balls"] * (float(g["byes"].sum()) / tb)) - g["byes"]
+                raw_c = g["xcatch_raa"] + g["st_raa"] + g["mst_raa"]
+                c_ctr = raw_c - g["balls"] * (float(raw_c.sum()) / tb)
+            else:
+                byes_ctr = 0.0
+                avg_c = float(g["catches"].sum()) / tb
+                range_raa = (g["catches"] - g["balls"] * avg_c) * (0.12 * lam)
+                c_ctr = g["xcatch_raa"] + range_raa
+            g["field_raa_xcatch"] = (c_ctr + g_ctr + byes_ctr).round(4)
+            m_parts.append(g[["match_id", "player_id", "format", "gender", "is_wk", "field_raa_xcatch"]])
+
+        m_final = pd.concat(m_parts, ignore_index=True)
+        m_final["format"] = m_final["format"].replace({"Test": "TEST"})
+        out_match_raa.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.Table.from_pandas(m_final, preserve_index=False), out_match_raa, compression="snappy")
+        print(f"Wrote {out_match_raa} ({len(m_final):,} player-matches, {out_match_raa.stat().st_size/1024:.1f} KB, SNAPPY)")
 
     boards = []
     pools = [
@@ -902,11 +1025,12 @@ def fit_and_export_ratings(df: pd.DataFrame, direct: pd.DataFrame, ex: pd.DataFr
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build calibrated cricket xCatch + Exact Ground Runs ratings")
+    ap = argparse.ArgumentParser(description="Build calibrated cricket xCatch v2 + Exact Ground Runs ratings")
     ap.add_argument("--espn-dir", default="espn_playbyplay/combined", help="Dir with espn_balls_*.parquet")
     ap.add_argument("--unified-db", default="espn_playbyplay/unified_cricinfo.duckdb", help="Optional unified_cricinfo.duckdb for enriched country/names")
     ap.add_argument("--d2-cache", default="espn_playbyplay/combined/cricinfo_fielding_d2_scored.parquet", help="SHA-256 cached Decision-2 scored events parquet")
     ap.add_argument("--out-ratings", default="blog/fielding-ratings.parquet", help="Output SNAPPY parquet for R2 / inthegame.blog")
+    ap.add_argument("--out-match-raa", default="", help="Optional per-match fielding RAA SNAPPY parquet for bouncer v3 field_rating")
     ap.add_argument("--score-new", action="store_true", help="Score unseen balls via gemini-decision-2 (requires GEMINI_API_KEY)")
     ap.add_argument("--max-spend-usd", type=float, default=2.0, help="Hard USD spend guardrail for incremental Decision-2 calls")
     args = ap.parse_args()
@@ -916,7 +1040,7 @@ def main():
     udb = Path(args.unified_db) if args.unified_db else None
     cache_pq = Path(args.d2_cache)
 
-    cands, direct, exp, pmeta = extract_from_espn(espn_dir, udb)
+    cands, direct, exp, match_exp, pmeta, bspin = extract_from_espn(espn_dir, udb)
     print(f"Extracted {len(cands):,} candidate events, {len(direct):,} direct stumping/RO, {len(exp):,} player exposures in {time.time() - t0:.1f}s")
 
     cached = pd.read_parquet(cache_pq) if cache_pq.exists() else pd.DataFrame()
@@ -935,7 +1059,23 @@ def main():
     if cached.empty:
         raise RuntimeError("No Decision-2 scored cache available. Download cricinfo_fielding_d2_scored.parquet or run with --score-new.")
 
-    fit_and_export_ratings(cached, direct, exp, pmeta, Path(args.out_ratings))
+    # Attach outcome-blind commentary snippet, over, and bowler_name by sha for xCatch v2 features
+    cands_meta = cands.drop_duplicates("sha", keep="first")[["sha", "comm", "over", "bowler_name"]]
+    comm_map = dict(zip(cands_meta["sha"], cands_meta["comm"]))
+    if "over" not in cached.columns or "bowler_name" not in cached.columns:
+        cached = cached.merge(cands_meta[["sha", "over", "bowler_name"]], on="sha", how="left", suffixes=("", "_c"))
+        if "over_c" in cached.columns:
+            cached["over"] = cached["over"].fillna(cached["over_c"])
+            cached.drop(columns=["over_c"], inplace=True)
+        if "bowler_name_c" in cached.columns:
+            cached["bowler_name"] = cached["bowler_name"].fillna(cached["bowler_name_c"])
+            cached.drop(columns=["bowler_name_c"], inplace=True)
+
+    out_m = Path(args.out_match_raa) if args.out_match_raa else None
+    fit_and_export_ratings(
+        cached, direct, exp, pmeta, Path(args.out_ratings),
+        comm_map=comm_map, bowler_spin_map=bspin, match_exp_df=match_exp, out_match_raa=out_m,
+    )
 
 
 if __name__ == "__main__":
