@@ -46,7 +46,9 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from scipy.optimize import minimize
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import GroupKFold
 from sklearn.preprocessing import SplineTransformer
 
 BUCKETS = [
@@ -61,7 +63,41 @@ BUCKETS = [
 ]
 
 LAMBDA_FMT = {"T20": 10.5, "ODI": 18.0, "Test": 33.0}
+DECAY_DAYS_FMT = {"T20": 1095.0, "ODI": 1460.0, "Test": 1825.0}
 RUNS_MAP = {"r_neg3": -3.0, "r_neg2": -2.0, "r_neg1": -1.0, "r_0": 0.0, "r_pos1": 1.0, "r_pos2": 2.0, "r_pos3": 3.0}
+
+MASK_SUBS = [
+    (re.compile(r"\b(?:dropped|drops|drop|put\s+down|puts\s+(?:it\s+|him\s+|her\s+)?down|grassed|grasses|spilled|spills|spilt|shelled|shells|fluffed|fluffs|parried\s+away|couldn't\s+hold\s+on|can't\s+hold\s+on|fails?\s+to\s+hold\s+on|spills?\s+the\s+chance|puts?\s+a\s+chance\s+down|gets?\s+a\s+life|survives?|reprieve|let-?off)\b", re.I), "[OUTCOME]"),
+    (re.compile(r"\b(?:caught|catches|holes?\s+out|got\s+him|got\s+her|picked\s+out|picks\s+out|finds?\s+the\s+fielder|taken\s+a\s+(?:very\s+)?(?:good|great|sharp|brilliant|stunning|superb|fine|simple|easy|safe|clean|smart|regulation)?\s*catch|takes?\s+(?:it|the\s+catch|a\s+catch|a\s+simple|a\s+good|a\s+great|a\s+sharp|a\s+brilliant|a\s+stunning|a\s+superb|a\s+blinder|a\s+screamer|a\s+stunner|a\s+fine|a\s+safe|a\s+clean|a\s+smart|a\s+regulation)|holds?\s+(?:on|onto\s+it|the\s+catch)|pouched|pouches|clings?\s+on|snatches?|plucks?|gobbles?\s+up|gobbled|gathers?\s+cleanly|makes?\s+no\s+mistake|safe\s+hands|gone!|out!|depart(?:s|ed)|has\s+to\s+go|walks?\s+back|falls?\s+for|dismissed|wicket!)\b", re.I), "[OUTCOME]"),
+    (re.compile(r"\b(?:blinder|screamer|stunner|ripper|corker|worldie|beauty|gem\s+of\s+a\s+catch|sitter|dolly|regulation\s+catch|lollipop)\b", re.I), "[CHANCE]"),
+    (re.compile(r"\b(?:what\s+a\s+catch|superb\s+catch|brilliant\s+catch|stunning\s+catch|great\s+catch|fine\s+catch|good\s+catch|smart\s+catch|sharp\s+catch|simple\s+catch|easy\s+catch|safe\s+catch)\b", re.I), "[CHANCE]"),
+    (re.compile(r"\b(?:half-?chance|tough\s+chance|difficult\s+chance|sharp\s+chance|simple\s+chance|easy\s+chance|clear\s+chance|clear-?cut\s+chance|chance\s+goes\s+begging)\b", re.I), "[CHANCE]"),
+]
+
+
+def mask_outcome(text: str | None) -> str:
+    s = str(text or "")
+    for rx, rep in MASK_SUBS:
+        s = rx.sub(rep, s)
+    s = re.sub(r"(\[(?:OUTCOME|CHANCE)\]\s*){2,}", r"\1", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+Q_MASKED = {
+    "masked_difficulty": {
+        "type": "score",
+        "instructions": (
+            "Catch outcome is masked as [OUTCOME]/[CHANCE]. Rate physical chance difficulty from 0 (routine) to 3 (extreme) "
+            "using ONLY trajectory, ball speed/height, fielding position, movement, and reaction time."
+        ),
+        "criteria": [
+            "Routine straight-to-fielder chance, plenty of time, minimal movement.",
+            "Standard chance requiring normal movement, judgment, or routine edge.",
+            "Hard chance: fast edge, running catch, sharp reaction, swirling skier, or dive.",
+            "Extreme chance: full-stretch dive, fingertips, very fast deflection, or acrobatic boundary effort.",
+        ],
+    }
+}
 
 STOP_SURNAMES = {
     "short", "long", "deep", "wide", "fine", "square", "cover", "point", "slip", "gully",
@@ -352,7 +388,9 @@ def extract_from_espn(espn_dir: Path, unified_db: Path | None = None):
     direct_events = []
     # Exposure accumulators: (pid, fmt, gnd) -> [name, rich_matches_set, rich_balls, wk_matches_set, wk_balls, wk_byes, last_date]
     exp_acc: dict[tuple[str, str, str], list] = {}
-    match_exp_acc: dict[tuple[str, str, str, str], list] = {}  # (mid, pid, fmt, gnd) -> [is_wk, balls, byes]
+    match_exp_acc: dict[tuple[str, str, str, str], list] = {}  # (mid, pid, fmt, gnd) -> [is_wk, balls, byes, mdate]
+    match_verb: dict[str, tuple[int, float]] = {}  # mid -> (n_balls, avg_comm_chars)
+    match_dates_all: dict[str, str] = {}
 
     def add_exp(pid: str, pname: str, fmt: str, gnd: str, mid: str, balls: int, is_wk: bool, byes: int, mdate: str):
         k = (pid, fmt, gnd)
@@ -371,11 +409,13 @@ def extract_from_espn(espn_dir: Path, unified_db: Path | None = None):
         mk = (mid, pid, fmt, gnd)
         mrec = match_exp_acc.get(mk)
         if mrec is None:
-            match_exp_acc[mk] = [bool(is_wk), balls, byes]
+            match_exp_acc[mk] = [bool(is_wk), balls, byes, mdate]
         else:
             mrec[0] = mrec[0] or bool(is_wk)
             mrec[1] += balls
             mrec[2] += byes
+            if mdate > mrec[3]:
+                mrec[3] = mdate
 
     for fn, fmt, gnd in BUCKETS:
         bp = espn_dir / fn
@@ -389,16 +429,26 @@ def extract_from_espn(espn_dir: Path, unified_db: Path | None = None):
 
         rich_mids = set()
         b_dates = {}
-        for mid, nb, nc, bd in con.execute(f"""
+        for mid, nb, nc, avg_len, bd in con.execute(f"""
             SELECT CAST(match_id AS VARCHAR), COUNT(*),
                    SUM(CASE WHEN commentary_text IS NOT NULL AND LENGTH(TRIM(commentary_text)) > 0 THEN 1 ELSE 0 END),
-                   MAX(CAST(ball_date AS VARCHAR))
+                   AVG(LENGTH(COALESCE(commentary_text, ''))),
+                   CAST(MAX(COALESCE(
+                       TRY_CAST(ball_date AS DATE),
+                       TRY_STRPTIME(REGEXP_REPLACE(TRIM(CAST(ball_date AS VARCHAR)), '[ T].*', ''), '%Y-%m-%d')::DATE
+                   )) AS VARCHAR)
             FROM read_parquet('{p}') GROUP BY 1
         """).fetchall():
             if nb > 0 and nc >= 0.75 * nb:
                 rich_mids.add(mid)
+                match_verb[mid] = (int(nb), float(avg_len or 0.0))
             if bd:
-                b_dates[mid] = bd[:10]
+                m_dt = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", str(bd).strip())
+                iso_bd = f"{int(m_dt.group(1)):04d}-{int(m_dt.group(2)):02d}-{int(m_dt.group(3)):02d}" if m_dt else ""
+                if iso_bd:
+                    b_dates[mid] = iso_bd
+                    if mid not in match_dates_all or iso_bd > match_dates_all[mid]:
+                        match_dates_all[mid] = iso_bd
 
         if not rich_mids:
             continue
@@ -547,7 +597,8 @@ def extract_from_espn(espn_dir: Path, unified_db: Path | None = None):
                             sha = ball_sha("T1_catch", mid, int(inn or 0), int(ov or 0), int(bl or 0), f1_pid, comm_snippet)
                             candidates.append({
                                 "sha": sha, "track": "T1_catch", "regex_event": "catch",
-                                "format": fmt, "gender": gnd, "match_id": mid, "over": int(ov or 0),
+                                "format": fmt, "gender": gnd, "match_id": mid,
+                                "innings": int(inn or 1), "over": int(ov or 0), "ball": int(bl or 1),
                                 "player_id": f1_pid, "player_name": f1_nm, "bowler_name": bwl_nm or "", "is_wk": bool(is_k_final),
                                 "runs": int(runs), "comm": comm_snippet, "xi_compact": "",
                             })
@@ -618,7 +669,8 @@ def extract_from_espn(espn_dir: Path, unified_db: Path | None = None):
             sha = ball_sha(track, mid, int(inn or 0), int(ov or 0), int(bl or 0), f1_pid, comm_snippet)
             candidates.append({
                 "sha": sha, "track": track, "regex_event": ev_type,
-                "format": fmt, "gender": gnd, "match_id": mid, "over": int(ov or 0),
+                "format": fmt, "gender": gnd, "match_id": mid,
+                "innings": int(inn or 1), "over": int(ov or 0), "ball": int(bl or 1),
                 "player_id": f1_pid, "player_name": f1_nm, "bowler_name": bwl_nm or "", "is_wk": bool(is_k_final),
                 "runs": int(runs), "comm": comm_snippet, "xi_compact": xi_compact,
             })
@@ -637,11 +689,11 @@ def extract_from_espn(espn_dir: Path, unified_db: Path | None = None):
     match_exp_rows = [
         {
             "match_id": mid, "player_id": pid, "format": fmt, "gender": gnd,
-            "is_wk": mrec[0], "balls": mrec[1], "byes": mrec[2],
+            "is_wk": mrec[0], "balls": mrec[1], "byes": mrec[2], "match_date": mrec[3],
         }
         for (mid, pid, fmt, gnd), mrec in match_exp_acc.items()
     ]
-    return pd.DataFrame(candidates), pd.DataFrame(direct_events), pd.DataFrame(exp_rows), pd.DataFrame(match_exp_rows), player_meta, bowler_spin_map
+    return pd.DataFrame(candidates), pd.DataFrame(direct_events), pd.DataFrame(exp_rows), pd.DataFrame(match_exp_rows), player_meta, bowler_spin_map, match_verb, match_dates_all
 
 
 def score_new_with_decision2(new_df: pd.DataFrame, max_spend_usd: float = 2.0, workers: int = 24) -> pd.DataFrame:
@@ -756,11 +808,70 @@ def fit_monotone_logistic(x, y):
     return res.x
 
 
-def fit_xcatch_v2(chances: pd.DataFrame, comm_map: dict[str, str], bowler_spin_map: dict[str, float]) -> np.ndarray:
-    """Strictly outcome-blind xCatch v2: smooth d2_diff spline + structural position + pace/spin + phase."""
-    ch = chances.copy()
+def load_hawkeye_physics(unified_db: Path | None, hawkeye_dir: Path | None = None) -> pd.DataFrame:
+    """Load Hawkeye pre-catch physics (wagon_x/y/zone, shot_type, shot_control, pitch_line/length) read-only."""
+    con = duckdb.connect()
+    try:
+        if unified_db and unified_db.exists():
+            con.execute(f"ATTACH '{unified_db.as_posix()}' AS u (READ_ONLY)")
+            hw = con.execute("""
+                SELECT CAST(match_id AS VARCHAR) AS match_id,
+                       CAST(innings AS INTEGER) AS innings,
+                       CAST(over + 1 AS INTEGER) AS over_num,
+                       CAST(ball AS INTEGER) AS ball_num,
+                       wagon_x, wagon_y, wagon_zone,
+                       pitch_line, pitch_length, shot_type, shot_control
+                FROM u.cricinfo_unified.deliveries
+                WHERE wagon_x IS NOT NULL OR shot_type IS NOT NULL OR pitch_length IS NOT NULL
+            """).df()
+        elif hawkeye_dir and hawkeye_dir.exists() and list(hawkeye_dir.glob("cricinfo_balls_*.parquet")):
+            glob_p = (hawkeye_dir / "cricinfo_balls_*.parquet").as_posix()
+            hw = con.execute(f"""
+                SELECT CAST(match_id AS VARCHAR) AS match_id,
+                       CAST(innings_number AS INTEGER) AS innings,
+                       CAST(over_number AS INTEGER) AS over_num,
+                       CAST(ball_number AS INTEGER) AS ball_num,
+                       TRY_CAST(wagon_x AS DOUBLE) AS wagon_x,
+                       TRY_CAST(wagon_y AS DOUBLE) AS wagon_y,
+                       TRY_CAST(wagon_zone AS INTEGER) AS wagon_zone,
+                       CAST(pitch_line AS VARCHAR) AS pitch_line,
+                       CAST(pitch_length AS VARCHAR) AS pitch_length,
+                       CAST(shot_type AS VARCHAR) AS shot_type,
+                       TRY_CAST(shot_control AS INTEGER) AS shot_control
+                FROM read_parquet('{glob_p}', union_by_name=true)
+                WHERE wagon_x IS NOT NULL OR shot_type IS NOT NULL OR pitch_length IS NOT NULL
+            """).df()
+        else:
+            return pd.DataFrame()
+    finally:
+        con.close()
+    return hw.drop_duplicates(subset=["match_id", "innings", "over_num", "ball_num"], keep="first")
+
+
+def fit_xcatch_v3(
+    chances: pd.DataFrame,
+    comm_map: dict[str, str],
+    bowler_spin_map: dict[str, float],
+    hw_df: pd.DataFrame | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Strictly outcome-blind, 5-fold match-grouped OOF xCatch v3:
+    outcome-masked difficulty + Hawkeye pre-catch physics + structural position + pace/spin + phase,
+    with strict monotone (-1) constraint on difficulty so harder chances never get higher xCatch.
+    """
+    ch = chances.copy().reset_index(drop=True)
     comm = ch["sha"].map(comm_map).fillna("").astype(str)
-    # Structural fielding positions ONLY (zero outcome-biased words like sitter/dolly/blinder/dive)
+
+    # Blend outcome-masked d2_diff_masked with linearly calibrated unmasked d2_diff on any unmasked tail
+    if "d2_diff_masked" in ch.columns and ch["d2_diff_masked"].notna().sum() >= 500:
+        ov_m = ch["d2_diff_masked"].notna() & ch["d2_diff"].notna()
+        b_cal, a_cal = np.polyfit(ch.loc[ov_m, "d2_diff"].astype(float), ch.loc[ov_m, "d2_diff_masked"].astype(float), 1)
+        diff_v3 = ch["d2_diff_masked"].fillna((a_cal + b_cal * ch["d2_diff"].astype(float)).clip(0.0, 3.0)).astype(float).values
+        n_masked = int(ch["d2_diff_masked"].notna().sum())
+    else:
+        diff_v3 = ch["d2_diff"].fillna(0.0).clip(0.0, 3.0).astype(float).values
+        n_masked = 0
+
+    # Strictly structural fielding positions (zero outcome-biased adjectives)
     pos_slip = comm.str.contains(r"\b(?:first|second|third|fourth|leg)?\s*slip\b|\bgully\b", case=False, regex=True).astype(float).values
     pos_close = comm.str.contains(r"\b(?:short\s+leg|silly\s+point|silly\s+mid|forward\s+short\s+leg|bat.?pad)\b", case=False, regex=True).astype(float).values
     pos_deep = comm.str.contains(r"\b(?:deep|long.?on|long.?off|boundary|rope|cow\s+corner|sweeper|third\s+man|fine\s+leg)\b", case=False, regex=True).astype(float).values
@@ -771,27 +882,99 @@ def fit_xcatch_v2(chances: pd.DataFrame, comm_map: dict[str, str], bowler_spin_m
     is_pp = (((fmt_s == "T20") & (ov <= 6)) | ((fmt_s == "ODI") & (ov <= 10))).astype(float).values
     is_death = (((fmt_s == "T20") & (ov >= 16)) | ((fmt_s == "ODI") & (ov >= 41))).astype(float).values
     is_new_ball = ((fmt_s == "Test") & ((ov % 80) <= 20)).astype(float).values
-
-    diff_val = ch["d2_diff"].fillna(0.0).clip(0.0, 3.0).values.reshape(-1, 1)
-    spl = SplineTransformer(n_knots=5, degree=2, include_bias=False)
-    diff_spl = spl.fit_transform(diff_val)
     is_odi = (fmt_s == "ODI").astype(float).values
     is_test = (fmt_s == "Test").astype(float).values
     is_fem = (ch["gender"].astype(str) == "female").astype(float).values
     is_wk = ch["is_wk"].astype(bool).astype(float).values
-    d1 = diff_val[:, 0]
+
+    # Hawkeye pre-catch physics (NaN where unavailable — handled natively by HistGradientBoosting)
+    n = len(ch)
+    hw_wx = np.full(n, np.nan)
+    hw_wy = np.full(n, np.nan)
+    hw_dist = np.full(n, np.nan)
+    hw_angle = np.full(n, np.nan)
+    hw_zone = np.full(n, np.nan)
+    hw_sc = np.full(n, np.nan)
+    hw_st = np.full(n, np.nan)
+    hw_pl = np.full(n, np.nan)
+    hw_plen = np.full(n, np.nan)
+    n_hw = 0
+    if hw_df is not None and not hw_df.empty and {"innings", "over", "ball"}.issubset(ch.columns):
+        j = ch[["match_id", "innings", "over", "ball"]].copy()
+        j["match_id"] = j["match_id"].astype(str)
+        j["innings"] = j["innings"].fillna(1).astype(int)
+        j["over_num"] = j["over"].fillna(1).astype(int)
+        j["ball_num"] = j["ball"].fillna(1).astype(int)
+        jm = j.merge(hw_df, on=["match_id", "innings", "over_num", "ball_num"], how="left")
+        wx = pd.to_numeric(jm["wagon_x"], errors="coerce")
+        wy = pd.to_numeric(jm["wagon_y"], errors="coerce")
+        vw = (wx > 0) & (wy > 0)
+        hw_wx = np.where(vw, wx, np.nan)
+        hw_wy = np.where(vw, wy, np.nan)
+        hw_dist = np.where(vw, np.sqrt((wx - 180.0) ** 2 + (wy - 165.0) ** 2), np.nan)
+        hw_angle = np.where(vw, np.arctan2(wy - 165.0, wx - 180.0), np.nan)
+        hw_zone = np.where(vw, pd.to_numeric(jm["wagon_zone"], errors="coerce"), np.nan)
+        hw_sc = pd.to_numeric(jm["shot_control"], errors="coerce").to_numpy(dtype=np.float64)
+        for arr_name, col in (("st", "shot_type"), ("pl", "pitch_line"), ("plen", "pitch_length")):
+            codes = jm[col].astype("category").cat.codes.astype(float).to_numpy()
+            vals = np.where(jm[col].notna(), codes, np.nan)
+            if arr_name == "st":
+                hw_st = vals
+            elif arr_name == "pl":
+                hw_pl = vals
+            else:
+                hw_plen = vals
+        n_hw = int((np.isfinite(hw_wx) | np.isfinite(hw_st)).sum())
 
     X = np.column_stack([
-        diff_spl,
+        diff_v3,
         is_odi, is_test, is_fem, is_wk,
-        d1 * is_wk, d1 * is_odi, d1 * is_test, d1 * is_fem,
         pos_slip, pos_close, pos_deep, pos_ring,
         is_spin, is_pp, is_death, is_new_ball,
+        hw_wx, hw_wy, hw_dist, hw_angle, hw_zone, hw_sc, hw_st, hw_pl, hw_plen,
     ])
     y = ch["caught"].values.astype(int)
-    lr = LogisticRegression(C=1.0, max_iter=500)
-    lr.fit(X, y)
-    return lr.predict_proba(X)[:, 1]
+    groups = ch["match_id"].astype(str).values
+    mono = [-1] + [0] * (X.shape[1] - 1)
+
+    oof = np.zeros(n, dtype=np.float64)
+    gkf = GroupKFold(n_splits=5)
+    for tr, te in gkf.split(X, y, groups):
+        gb = HistGradientBoostingClassifier(
+            max_depth=4, learning_rate=0.05, max_iter=220, min_samples_leaf=60,
+            monotonic_cst=mono, random_state=42,
+        )
+        gb.fit(X[tr], y[tr])
+        oof[te] = gb.predict_proba(X[te])[:, 1]
+
+    print(f"xCatch v3 5-fold OOF fitted across {n:,} chances (masked={n_masked:,}, hawkeye={n_hw:,}, mean C - xC = {(y - oof).mean():+.6f})")
+    return oof, diff_v3
+
+
+def compute_verbosity_multipliers(df: pd.DataFrame, match_verb: dict[str, tuple[int, float]]) -> tuple[dict[str, float], dict[str, float]]:
+    """Compute clipped [0.65, 1.50] per-match commentary verbosity multipliers for ground saves & errors."""
+    if not match_verb:
+        return {}, {}
+    vm = pd.DataFrame(
+        [{"match_id": k, "n_balls": v[0], "avg_comm_chars": v[1]} for k, v in match_verb.items()]
+    )
+    med_chars = float(vm["avg_comm_chars"].median())
+    ev_m = df.groupby("match_id", as_index=False).agg(
+        sv_r=("exact_ground_runs", lambda s: s[df.loc[s.index, "d2_event"] == "boundary_save"].sum()),
+        er_r=("exact_ground_runs", lambda s: (-s[df.loc[s.index, "d2_event"].isin(["misfield", "overthrow"])]).sum()),
+    )
+    vm = vm.merge(ev_m, on="match_id", how="left").fillna(0.0)
+    vm["sv_rate"] = 1000.0 * vm["sv_r"] / vm["n_balls"].clip(lower=1)
+    vm["er_rate"] = 1000.0 * vm["er_r"] / vm["n_balls"].clip(lower=1)
+    x_log = np.log(vm["avg_comm_chars"].clip(lower=30.0) / max(30.0, med_chars))
+
+    out_maps = {}
+    for col, key in (("sv_rate", "save"), ("er_rate", "err")):
+        a = float(vm[col].mean())
+        b = float(np.cov(x_log, vm[col])[0, 1] / max(1e-9, np.var(x_log))) if len(vm) > 5 else 0.0
+        mult = np.clip((a + b * x_log) / max(1e-6, a), 0.65, 1.50)
+        out_maps[key] = dict(zip(vm["match_id"].astype(str), mult.astype(float)))
+    return out_maps["save"], out_maps["err"]
 
 
 def fit_and_export_ratings(
@@ -804,24 +987,38 @@ def fit_and_export_ratings(
     bowler_spin_map: dict[str, float] | None = None,
     match_exp_df: pd.DataFrame | None = None,
     out_match_raa: Path | None = None,
+    hw_df: pd.DataFrame | None = None,
+    match_verb: dict[str, tuple[int, float]] | None = None,
 ):
-    """Fit outcome-blind xCatch v2 curves and write SNAPPY fielding-ratings.parquet + optional per-match RAA."""
+    """Fit xCatch v3 (OOF Hawkeye + Outcome-Masked + Verbosity Normalization + 3-Year Time Decay) and export SNAPPY parquets."""
     df = df.drop_duplicates(subset=["sha"], keep="last").reset_index(drop=True)
+    df["match_id"] = df["match_id"].astype(str)
     chances = df[df["d2_event"].isin(["catch_taken", "dropped_catch", "half_chance"])].copy()
     chances["caught"] = (chances["d2_event"] == "catch_taken").astype(float)
-    chances["xcatch"] = fit_xcatch_v2(chances, comm_map or {}, bowler_spin_map or {})
+    xc_oof, diff_v3 = fit_xcatch_v3(chances, comm_map or {}, bowler_spin_map or {}, hw_df=hw_df)
+    chances["xcatch"] = xc_oof
+    chances["diff_v3"] = diff_v3
     chances["c_minus_xc"] = chances["caught"] - chances["xcatch"]
-    print(f"xCatch v2 fitted across {len(chances):,} chances (mean C - xC = {chances['c_minus_xc'].mean():+.6f})")
 
     df["exact_ground_runs"] = 0.0
     m_save = df["d2_event"] == "boundary_save"
     m_err = df["d2_event"].isin(["misfield", "overthrow"])
     df.loc[m_save, "exact_ground_runs"] = df.loc[m_save, "d2_runs"].map(RUNS_MAP).fillna(1.5).clip(lower=0.5)
     df.loc[m_err, "exact_ground_runs"] = df.loc[m_err, "d2_runs"].map(RUNS_MAP).fillna(-1.0).clip(upper=-0.5)
-    df = df.merge(chances[["sha", "caught", "xcatch", "c_minus_xc"]], on="sha", how="left")
 
-    # Optional per-match player fielding RAA export for bouncer's core field_rating / BOUNCER composite
-    if out_match_raa is not None and match_exp_df is not None and not match_exp_df.empty:
+    # Commentary-verbosity normalization on ground fielding runs (removes 2.2x IPL/WC verbosity inflation)
+    sv_mult, er_mult = compute_verbosity_multipliers(df, match_verb or {})
+    df["ground_runs_norm"] = df["exact_ground_runs"].copy()
+    if sv_mult:
+        df.loc[m_save, "ground_runs_norm"] = df.loc[m_save, "exact_ground_runs"] / df.loc[m_save, "match_id"].map(sv_mult).fillna(1.0)
+    if er_mult:
+        df.loc[m_err, "ground_runs_norm"] = df.loc[m_err, "exact_ground_runs"] / df.loc[m_err, "match_id"].map(er_mult).fillna(1.0)
+
+    df = df.merge(chances[["sha", "caught", "xcatch", "c_minus_xc", "diff_v3"]], on="sha", how="left")
+
+    # Build per-match player fielding RAA (used BOTH for bouncer v3 field_rating AND 3-year time-decayed standalone ratings!)
+    m_final = None
+    if match_exp_df is not None and not match_exp_df.empty:
         dm = df.copy()
         dm["lam"] = dm["format"].map(LAMBDA_FMT).fillna(15.0)
         dm["xcatch_raa"] = dm["c_minus_xc"].fillna(0.0) * 0.70 * dm["lam"]
@@ -831,10 +1028,11 @@ def fit_and_export_ratings(
             catches=("is_c", "sum"),
             xcatch_raa=("xcatch_raa", "sum"),
             mst_raa=("mst_raa", "sum"),
-            ground_runs=("exact_ground_runs", "sum"),
+            ground_runs=("ground_runs_norm", "sum"),
         )
         if not direct.empty:
             dd = direct.copy()
+            dd["match_id"] = dd["match_id"].astype(str)
             dd["lam"] = dd["format"].map(LAMBDA_FMT).fillna(15.0)
             dd["st_raa"] = np.where(dd["event_type"] == "stumping", 0.30 * dd["lam"], 0.0)
             dd["ro_raa"] = np.where(dd["event_type"] == "run_out", 0.50 * dd["lam"] * dd["credit_weight"], 0.0)
@@ -844,13 +1042,14 @@ def fit_and_export_ratings(
         else:
             m_dir = pd.DataFrame(columns=["match_id", "player_id", "format", "gender", "st_raa", "ro_raa"])
 
-        m_out = match_exp_df.merge(m_ev, on=["match_id", "player_id", "format", "gender"], how="left").merge(
+        m_out = match_exp_df.copy()
+        m_out["match_id"] = m_out["match_id"].astype(str)
+        m_out = m_out.merge(m_ev, on=["match_id", "player_id", "format", "gender"], how="left").merge(
             m_dir, on=["match_id", "player_id", "format", "gender"], how="left"
         )
         for c in ("catches", "xcatch_raa", "mst_raa", "ground_runs", "st_raa", "ro_raa"):
             m_out[c] = m_out[c].fillna(0.0)
 
-        # Center role baselines (byes for keepers, catch-range for outfielders, ground+RO for each role) per (format, gender, is_wk)
         m_parts = []
         for (fmt, gnd, wk), grp in m_out.groupby(["format", "gender", "is_wk"]):
             g = grp.copy()
@@ -867,14 +1066,18 @@ def fit_and_export_ratings(
                 avg_c = float(g["catches"].sum()) / tb
                 range_raa = (g["catches"] - g["balls"] * avg_c) * (0.12 * lam)
                 c_ctr = g["xcatch_raa"] + range_raa
+            g["xcatch_raa_m"] = g["xcatch_raa"]
+            g["ground_raa_m"] = g_ctr
             g["field_raa_xcatch"] = (c_ctr + g_ctr + byes_ctr).round(4)
-            m_parts.append(g[["match_id", "player_id", "format", "gender", "is_wk", "field_raa_xcatch"]])
+            m_parts.append(g)
 
         m_final = pd.concat(m_parts, ignore_index=True)
-        m_final["format"] = m_final["format"].replace({"Test": "TEST"})
-        out_match_raa.parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.Table.from_pandas(m_final, preserve_index=False), out_match_raa, compression="snappy")
-        print(f"Wrote {out_match_raa} ({len(m_final):,} player-matches, {out_match_raa.stat().st_size/1024:.1f} KB, SNAPPY)")
+        if out_match_raa is not None:
+            m_export = m_final[["match_id", "player_id", "format", "gender", "is_wk", "field_raa_xcatch"]].copy()
+            m_export["format"] = m_export["format"].replace({"Test": "TEST"})
+            out_match_raa.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(pa.Table.from_pandas(m_export, preserve_index=False), out_match_raa, compression="snappy")
+            print(f"Wrote {out_match_raa} ({len(m_export):,} player-matches, {out_match_raa.stat().st_size/1024:.1f} KB, SNAPPY)")
 
     boards = []
     pools = [
@@ -964,9 +1167,43 @@ def fit_and_export_ratings(
         out["total_raa"] = out["catch_raa_ctr"] + out["ground_raa_ctr"] + out["byes_raa"]
         k_b = 6000.0 if fmt == "T20" else (10000.0 if fmt == "ODI" else 15000.0)
         bpm = 115.0 if fmt == "T20" else (280.0 if fmt == "ODI" else 650.0)
-        out["skill_per_match"] = (out["total_raa"] / (out[balls_col] + k_b)) * bpm
-        out["xcatch_per_match"] = (out["xcatch_raa"] / (out[balls_col] + k_b)) * bpm
-        out["ground_per_match"] = (out["ground_raa_ctr"] / (out[balls_col] + k_b)) * bpm
+
+        # 3-year exponential time decay (1095d T20 / 1460d ODI / 1825d Test) for skill/match
+        # Active players decay to format's latest date; retired legends decay to their final match
+        if m_final is not None and not m_final.empty:
+            wk_bool = role == "keeper"
+            mf = m_final[(m_final["format"] == fmt) & (m_final["gender"] == gnd) & (m_final["is_wk"] == wk_bool)].copy()
+            if not mf.empty:
+                mf["dt"] = pd.to_datetime(mf["match_date"], errors="coerce")
+                fmt_max_dt = mf["dt"].max()
+                p_last = mf.groupby("player_id")["dt"].transform("max")
+                ref_dt = pd.Series(np.where(p_last >= pd.Timestamp("2024-01-01"), fmt_max_dt, p_last), index=mf.index)
+                age_days = (ref_dt - mf["dt"]).dt.days.fillna(0.0).clip(lower=0.0)
+                hl_days = DECAY_DAYS_FMT.get(fmt, 1095.0)
+                mf["w"] = np.exp(-np.log(2.0) * age_days / hl_days)
+                mf["w_tot"] = mf["w"] * mf["field_raa_xcatch"]
+                mf["w_xc"] = mf["w"] * mf["xcatch_raa_m"]
+                mf["w_gr"] = mf["w"] * mf["ground_raa_m"]
+                mf["w_b"] = mf["w"] * mf["balls"]
+                dec = mf.groupby("player_id", as_index=False).agg(
+                    w_tot=("w_tot", "sum"), w_xc=("w_xc", "sum"), w_gr=("w_gr", "sum"), w_b=("w_b", "sum")
+                )
+                out = out.merge(dec, on="player_id", how="left")
+                out["w_b"] = out["w_b"].fillna(out[balls_col])
+                out["w_tot"] = out["w_tot"].fillna(out["total_raa"])
+                out["w_xc"] = out["w_xc"].fillna(out["xcatch_raa"])
+                out["w_gr"] = out["w_gr"].fillna(out["ground_raa_ctr"])
+                out["skill_per_match"] = (out["w_tot"] / (out["w_b"] + k_b)) * bpm
+                out["xcatch_per_match"] = (out["w_xc"] / (out["w_b"] + k_b)) * bpm
+                out["ground_per_match"] = (out["w_gr"] / (out["w_b"] + k_b)) * bpm
+            else:
+                out["skill_per_match"] = (out["total_raa"] / (out[balls_col] + k_b)) * bpm
+                out["xcatch_per_match"] = (out["xcatch_raa"] / (out[balls_col] + k_b)) * bpm
+                out["ground_per_match"] = (out["ground_raa_ctr"] / (out[balls_col] + k_b)) * bpm
+        else:
+            out["skill_per_match"] = (out["total_raa"] / (out[balls_col] + k_b)) * bpm
+            out["xcatch_per_match"] = (out["xcatch_raa"] / (out[balls_col] + k_b)) * bpm
+            out["ground_per_match"] = (out["ground_raa_ctr"] / (out[balls_col] + k_b)) * bpm
         out["catch_pct"] = np.where((out["catches"] + out["drops"]) > 0, 100.0 * out["catches"] / (out["catches"] + out["drops"]), np.nan)
         out["role"] = role
         out["format"] = "TEST" if fmt == "Test" else fmt
@@ -1025,10 +1262,12 @@ def fit_and_export_ratings(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build calibrated cricket xCatch v2 + Exact Ground Runs ratings")
+    ap = argparse.ArgumentParser(description="Build calibrated cricket xCatch v3 + Exact Ground Runs ratings")
     ap.add_argument("--espn-dir", default="espn_playbyplay/combined", help="Dir with espn_balls_*.parquet")
-    ap.add_argument("--unified-db", default="espn_playbyplay/unified_cricinfo.duckdb", help="Optional unified_cricinfo.duckdb for enriched country/names")
+    ap.add_argument("--unified-db", default="espn_playbyplay/unified_cricinfo.duckdb", help="Optional unified_cricinfo.duckdb for enriched country/names + Hawkeye")
+    ap.add_argument("--hawkeye-dir", default="", help="Optional dir with cricinfo_balls_*.parquet when unified_db is absent")
     ap.add_argument("--d2-cache", default="espn_playbyplay/combined/cricinfo_fielding_d2_scored.parquet", help="SHA-256 cached Decision-2 scored events parquet")
+    ap.add_argument("--masked-cache", default="espn_playbyplay/combined/cricinfo_fielding_d2_masked.parquet", help="SHA-256 cached outcome-masked difficulty scores parquet")
     ap.add_argument("--out-ratings", default="blog/fielding-ratings.parquet", help="Output SNAPPY parquet for R2 / inthegame.blog")
     ap.add_argument("--out-match-raa", default="", help="Optional per-match fielding RAA SNAPPY parquet for bouncer v3 field_rating")
     ap.add_argument("--score-new", action="store_true", help="Score unseen balls via gemini-decision-2 (requires GEMINI_API_KEY)")
@@ -1038,9 +1277,11 @@ def main():
     t0 = time.time()
     espn_dir = Path(args.espn_dir)
     udb = Path(args.unified_db) if args.unified_db else None
+    hw_dir = Path(args.hawkeye_dir) if args.hawkeye_dir else None
     cache_pq = Path(args.d2_cache)
+    masked_pq = Path(args.masked_cache) if args.masked_cache else None
 
-    cands, direct, exp, match_exp, pmeta, bspin = extract_from_espn(espn_dir, udb)
+    cands, direct, exp, match_exp, pmeta, bspin, match_verb, _ = extract_from_espn(espn_dir, udb)
     print(f"Extracted {len(cands):,} candidate events, {len(direct):,} direct stumping/RO, {len(exp):,} player exposures in {time.time() - t0:.1f}s")
 
     cached = pd.read_parquet(cache_pq) if cache_pq.exists() else pd.DataFrame()
@@ -1059,22 +1300,33 @@ def main():
     if cached.empty:
         raise RuntimeError("No Decision-2 scored cache available. Download cricinfo_fielding_d2_scored.parquet or run with --score-new.")
 
-    # Attach outcome-blind commentary snippet, over, and bowler_name by sha for xCatch v2 features
-    cands_meta = cands.drop_duplicates("sha", keep="first")[["sha", "comm", "over", "bowler_name"]]
+    # Merge outcome-masked difficulty scores wherever cached
+    if masked_pq is not None and masked_pq.exists():
+        msk = pd.read_parquet(masked_pq).drop_duplicates("sha", keep="last")
+        if "d2_diff_masked" in msk.columns:
+            cached = cached.drop(columns=["d2_diff_masked"], errors="ignore").merge(
+                msk[["sha", "d2_diff_masked"]], on="sha", how="left"
+            )
+            print(f"Merged outcome-masked scores: {cached['d2_diff_masked'].notna().sum():,} rows")
+
+    # Attach outcome-blind commentary snippet, innings, over, ball, and bowler_name by sha for xCatch v3
+    cands_meta = cands.drop_duplicates("sha", keep="first")[["sha", "comm", "innings", "over", "ball", "bowler_name"]]
     comm_map = dict(zip(cands_meta["sha"], cands_meta["comm"]))
-    if "over" not in cached.columns or "bowler_name" not in cached.columns:
-        cached = cached.merge(cands_meta[["sha", "over", "bowler_name"]], on="sha", how="left", suffixes=("", "_c"))
-        if "over_c" in cached.columns:
-            cached["over"] = cached["over"].fillna(cached["over_c"])
-            cached.drop(columns=["over_c"], inplace=True)
-        if "bowler_name_c" in cached.columns:
-            cached["bowler_name"] = cached["bowler_name"].fillna(cached["bowler_name_c"])
-            cached.drop(columns=["bowler_name_c"], inplace=True)
+    cached = cached.merge(cands_meta[["sha", "innings", "over", "ball", "bowler_name"]], on="sha", how="left", suffixes=("", "_c"))
+    for c in ("innings", "over", "ball", "bowler_name"):
+        if f"{c}_c" in cached.columns:
+            cached[c] = cached[c].fillna(cached[f"{c}_c"])
+            cached.drop(columns=[f"{c}_c"], inplace=True)
+
+    hw_df = load_hawkeye_physics(udb, hw_dir)
+    if not hw_df.empty:
+        print(f"Loaded Hawkeye pre-catch physics: {len(hw_df):,} balls")
 
     out_m = Path(args.out_match_raa) if args.out_match_raa else None
     fit_and_export_ratings(
         cached, direct, exp, pmeta, Path(args.out_ratings),
         comm_map=comm_map, bowler_spin_map=bspin, match_exp_df=match_exp, out_match_raa=out_m,
+        hw_df=hw_df, match_verb=match_verb,
     )
 
 
