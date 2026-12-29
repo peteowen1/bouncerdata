@@ -794,6 +794,54 @@ def score_new_with_decision2(new_df: pd.DataFrame, max_spend_usd: float = 2.0, w
     return pd.DataFrame(scored)
 
 
+def score_new_masked_with_decision2(unmasked_df: pd.DataFrame, max_spend_usd: float = 1.0, workers: int = 24) -> pd.DataFrame:
+    """Incrementally score unseen catching chances with outcome-masked commentary via gemini-decision-2."""
+    if unmasked_df.empty:
+        return pd.DataFrame()
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        print(f"Skipping {len(unmasked_df):,} unmasked catching chances (GEMINI_API_KEY not set).")
+        return pd.DataFrame()
+
+    # Conservative pre-flight spend estimate (~270 input tokens/call @ $0.10/1M)
+    est_usd = len(unmasked_df) * 270 * 0.10 / 1_000_000
+    if est_usd > max_spend_usd:
+        raise RuntimeError(
+            f"Estimated masked Decision-2 spend (${est_usd:.2f}) exceeds --max-spend-usd (${max_spend_usd:.2f}) "
+            f"for {len(unmasked_df):,} new chances. Raise cap explicitly to proceed."
+        )
+
+    from google import genai
+    import threading
+
+    tls = threading.local()
+
+    def get_client():
+        c = getattr(tls, "client", None)
+        if c is None:
+            c = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+            tls.client = c
+        return c
+
+    print(f"Scoring {len(unmasked_df):,} new catching chances (outcome-masked) via gemini-decision-2 (est ${est_usd:.4f})...")
+
+    def score_one(row: dict) -> dict:
+        masked_comm = mask_outcome(row.get("comm", ""))[:260]
+        inp = f"{row['format']} wk={int(bool(row.get('is_wk', False)))}. {masked_comm}"
+        res = get_client().decisions.create(model="gemini-decision-2", input=inp, questions=Q_MASKED)
+        ans = res.answers or {}
+        sc = round(float(getattr(ans.get("masked_difficulty"), "score", 0.0) or 0.0), 4)
+        return {"sha": row["sha"], "d2_diff_masked": sc}
+
+    scored = []
+    recs = unmasked_df[["sha", "format", "is_wk", "comm"]].to_dict("records")
+    with ThreadPoolExecutor(max_workers=workers) as ex_pool:
+        futs = [ex_pool.submit(score_one, r) for r in recs]
+        for f in as_completed(futs):
+            scored.append(f.result())
+    return pd.DataFrame(scored)
+
+
 def fit_monotone_logistic(x, y):
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
@@ -1300,15 +1348,6 @@ def main():
     if cached.empty:
         raise RuntimeError("No Decision-2 scored cache available. Download cricinfo_fielding_d2_scored.parquet or run with --score-new.")
 
-    # Merge outcome-masked difficulty scores wherever cached
-    if masked_pq is not None and masked_pq.exists():
-        msk = pd.read_parquet(masked_pq).drop_duplicates("sha", keep="last")
-        if "d2_diff_masked" in msk.columns:
-            cached = cached.drop(columns=["d2_diff_masked"], errors="ignore").merge(
-                msk[["sha", "d2_diff_masked"]], on="sha", how="left"
-            )
-            print(f"Merged outcome-masked scores: {cached['d2_diff_masked'].notna().sum():,} rows")
-
     # Attach outcome-blind commentary snippet, innings, over, ball, and bowler_name by sha for xCatch v3
     cands_meta = cands.drop_duplicates("sha", keep="first")[["sha", "comm", "innings", "over", "ball", "bowler_name"]]
     comm_map = dict(zip(cands_meta["sha"], cands_meta["comm"]))
@@ -1317,6 +1356,28 @@ def main():
         if f"{c}_c" in cached.columns:
             cached[c] = cached[c].fillna(cached[f"{c}_c"])
             cached.drop(columns=[f"{c}_c"], inplace=True)
+
+    # Merge outcome-masked difficulty scores and incrementally top up any new catching chances when --score-new is set
+    msk = pd.read_parquet(masked_pq).drop_duplicates("sha", keep="last") if (masked_pq is not None and masked_pq.exists()) else pd.DataFrame(columns=["sha", "d2_diff_masked"])
+    if args.score_new and masked_pq is not None:
+        ch_mask = cached["d2_event"].isin(["catch_taken", "dropped_catch", "half_chance"])
+        seen_masked = set(msk["sha"].astype(str)) if not msk.empty else set()
+        need_mask = cached[ch_mask & (~cached["sha"].astype(str).isin(seen_masked))].copy()
+        need_mask["comm"] = need_mask["sha"].map(comm_map).fillna("")
+        need_mask = need_mask[need_mask["comm"].str.len() > 0].drop_duplicates("sha", keep="first")
+        if not need_mask.empty:
+            new_msk = score_new_masked_with_decision2(need_mask, max_spend_usd=args.max_spend_usd)
+            if not new_msk.empty:
+                msk = pd.concat([msk, new_msk], ignore_index=True).drop_duplicates("sha", keep="last")
+                masked_pq.parent.mkdir(parents=True, exist_ok=True)
+                msk.to_parquet(masked_pq, compression="snappy", index=False)
+                print(f"Updated masked cache {masked_pq} ({len(msk):,} rows)")
+
+    if not msk.empty and "d2_diff_masked" in msk.columns:
+        cached = cached.drop(columns=["d2_diff_masked"], errors="ignore").merge(
+            msk[["sha", "d2_diff_masked"]], on="sha", how="left"
+        )
+        print(f"Merged outcome-masked scores: {cached['d2_diff_masked'].notna().sum():,} rows")
 
     hw_df = load_hawkeye_physics(udb, hw_dir)
     if not hw_df.empty:
