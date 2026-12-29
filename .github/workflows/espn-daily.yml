@@ -165,6 +165,7 @@ jobs:
           fi
           pip install -q scipy scikit-learn pandas google-genai
           gh release download espn-playbyplay -p "cricinfo_fielding_d2_scored.parquet" -D espn_playbyplay/combined || true
+          gh release download espn-playbyplay -p "cricinfo_fielding_d2_masked.parquet" -D espn_playbyplay/combined || true
           for FMT in t20_club_male t20i_male t20_club_female t20i_female odi_male odi_female test_male test_female; do
             [ -f "espn_playbyplay/combined/espn_balls_${FMT}.parquet" ] || gh release download espn-playbyplay -p "espn_balls_${FMT}.parquet" -D espn_playbyplay/combined || true
           done
@@ -172,17 +173,18 @@ jobs:
           if [ -n "$GEMINI_API_KEY" ]; then
             SCORE_FLAG="--score-new --max-spend-usd 1.00"
           else
-            echo "GEMINI_API_KEY secret not configured — rebuilding xCatch ratings from cached Decision-2 scores"
+            echo "GEMINI_API_KEY secret not configured — rebuilding xCatch v3 ratings from cached Decision-2 scores"
           fi
           mkdir -p blog
           python scripts/build_fielding_xcatch.py \
             --espn-dir espn_playbyplay/combined \
             --unified-db "" \
             --d2-cache espn_playbyplay/combined/cricinfo_fielding_d2_scored.parquet \
+            --masked-cache espn_playbyplay/combined/cricinfo_fielding_d2_masked.parquet \
             --out-ratings blog/fielding-ratings.parquet \
             --out-match-raa espn_playbyplay/combined/cricinfo_fielding_match_raa.parquet \
             $SCORE_FLAG
-          for f in espn_playbyplay/combined/cricinfo_fielding_d2_scored.parquet espn_playbyplay/combined/cricinfo_fielding_match_raa.parquet blog/fielding-ratings.parquet; do
+          for f in espn_playbyplay/combined/cricinfo_fielding_d2_scored.parquet espn_playbyplay/combined/cricinfo_fielding_d2_masked.parquet espn_playbyplay/combined/cricinfo_fielding_match_raa.parquet blog/fielding-ratings.parquet; do
             if [ -f "$f" ]; then
               gh release upload espn-playbyplay "$f" --clobber
             fi
