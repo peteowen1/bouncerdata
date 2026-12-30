@@ -90,7 +90,7 @@ jobs:
             --output-dir espn_playbyplay/summary
       - name: Upload shard output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: espn-summary-shard-${{ matrix.shard }}
           path: espn_playbyplay/summary/*.parquet
