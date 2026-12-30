@@ -146,7 +146,7 @@ jobs:
         run: pip install requests pyarrow duckdb
 
       - name: Download prepare state
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: espn-prep-${{ inputs.format }}
           path: espn_playbyplay
@@ -207,7 +207,7 @@ jobs:
         run: pip install requests pyarrow duckdb
 
       - name: Download prepare state + all shard artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: /tmp/espn_artifacts
 
