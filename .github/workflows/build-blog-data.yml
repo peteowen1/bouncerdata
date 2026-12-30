@@ -140,6 +140,18 @@ jobs:
             echo "::warning::fielding-ratings.parquet not available yet"
           fi
 
+      - name: Download cricket Hawkeye skill ratings (Location+/Beat+, Control+/Shot-Making+)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.WORKFLOW_PAT }}
+        run: |
+          mkdir -p blog
+          if gh release download espn-playbyplay -p "hawkeye-skill.parquet" -D blog/; then
+            echo "Downloaded hawkeye-skill.parquet"
+          else
+            echo "::warning::hawkeye-skill.parquet not available yet"
+          fi
+
       - name: Aggregate
         run: Rscript scripts/build_blog_data.R
 
