@@ -163,7 +163,9 @@ jobs:
             echo "Skipping weekly fielding xCatch refresh on day $DOW (runs Mondays UTC or manual dispatch)"
             exit 0
           fi
-          pip install -q scipy scikit-learn pandas google-genai
+          pip install -q scipy scikit-learn pandas google-genai lightgbm
+          mkdir -p espn_playbyplay/hawkeye_bundles blog
+          gh release download cricinfo -p "cricinfo_balls_*.parquet" -D espn_playbyplay/hawkeye_bundles || true
           gh release download espn-playbyplay -p "cricinfo_fielding_d2_scored.parquet" -D espn_playbyplay/combined || true
           gh release download espn-playbyplay -p "cricinfo_fielding_d2_masked.parquet" -D espn_playbyplay/combined || true
           for FMT in t20_club_male t20i_male t20_club_female t20i_female odi_male odi_female test_male test_female; do
@@ -175,10 +177,10 @@ jobs:
           else
             echo "GEMINI_API_KEY secret not configured — rebuilding xCatch v3 ratings from cached Decision-2 scores"
           fi
-          mkdir -p blog
           python scripts/build_fielding_xcatch.py \
             --espn-dir espn_playbyplay/combined \
             --unified-db "" \
+            --hawkeye-dir espn_playbyplay/hawkeye_bundles \
             --d2-cache espn_playbyplay/combined/cricinfo_fielding_d2_scored.parquet \
             --masked-cache espn_playbyplay/combined/cricinfo_fielding_d2_masked.parquet \
             --out-ratings blog/fielding-ratings.parquet \
@@ -189,3 +191,39 @@ jobs:
               gh release upload espn-playbyplay "$f" --clobber
             fi
           done
+
+      - name: Weekly Cricket Hawkeye Stuff+ (Location+/Beat+, Control+/Shot-Making+) refresh
+        if: ${{ github.event_name == 'workflow_dispatch' || true }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Run weekly on Mondays (UTC day 1) or on manual workflow_dispatch
+          DOW=$(date -u +%u)
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && [ "$DOW" != "1" ]; then
+            echo "Skipping weekly Hawkeye Stuff+ refresh on day $DOW (runs Mondays UTC or manual dispatch)"
+            exit 0
+          fi
+          pip install -q lightgbm scipy scikit-learn pandas
+          mkdir -p espn_playbyplay/hawkeye_bundles blog
+          if ! ls espn_playbyplay/hawkeye_bundles/cricinfo_balls_*.parquet >/dev/null 2>&1; then
+            gh release download cricinfo -p "cricinfo_balls_*.parquet" -D espn_playbyplay/hawkeye_bundles || true
+          fi
+          for stem in espn_matches espn_players; do
+            [ -f "espn_playbyplay/combined/${stem}.parquet" ] || gh release download espn-playbyplay -p "${stem}.parquet" -D espn_playbyplay/combined || true
+          done
+          for FMT in t20_club_male t20i_male t20_club_female t20i_female odi_male odi_female test_male test_female; do
+            [ -f "espn_playbyplay/combined/espn_balls_${FMT}.parquet" ] || gh release download espn-playbyplay -p "espn_balls_${FMT}.parquet" -D espn_playbyplay/combined || true
+          done
+          if ! ls espn_playbyplay/hawkeye_bundles/cricinfo_balls_*.parquet >/dev/null 2>&1; then
+            echo "::warning::No cricinfo_balls_*.parquet Hawkeye bundles available — skipping Hawkeye Stuff+ refresh"
+            exit 0
+          fi
+          python scripts/build_hawkeye_skill.py \
+            --unified-db "" \
+            --hawkeye-dir espn_playbyplay/hawkeye_bundles \
+            --espn-dir espn_playbyplay/combined \
+            --out-skill blog/hawkeye-skill.parquet
+          if [ -f "blog/hawkeye-skill.parquet" ]; then
+            gh release upload espn-playbyplay "blog/hawkeye-skill.parquet" --clobber
+          fi
