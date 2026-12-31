@@ -17,7 +17,7 @@ Every dataset is published as a public Parquet file readable directly over HTTPS
 ```python
 import duckdb
 
-# 1. Query BOUNCER v3 player ratings (T20, ODI, Test — Men's & Women's)
+# 1. Query BOUNCER v3 player ratings (T20, ODI, Test - Men's & Women's)
 ratings = duckdb.sql("""
     SELECT rank_bat, player, country,
            ROUND(bat_rating, 2) AS bat_rating,
@@ -80,13 +80,13 @@ install_all_bouncer_data()
 
 The live web app at **[inthegame.blog/cricket](https://inthegame.blog/cricket/)** reads directly from public Cloudflare R2 Parquet files, which you can also query with DuckDB, Polars, Pandas, or Arrow:
 
-- [`player-ratings-v3.parquet`](https://data.inthegame.blog/cricket/player-ratings-v3.parquet) — BOUNCER v3 opponent- & competition-adjusted ratings across 6 pools (Men's & Women's T20, ODI, Test)
-- [`impact-ratings.parquet`](https://data.inthegame.blog/cricket/impact-ratings.parquet) — Causal ball-level RAA/WAA & phase splits
-- [`fielding-ratings.parquet`](https://data.inthegame.blog/cricket/fielding-ratings.parquet) — `xCatch` catching & ground-fielding runs saved (1999–present)
-- [`hawkeye-skill.parquet`](https://data.inthegame.blog/cricket/hawkeye-skill.parquet) — Dual-track Hawkeye *Stuff+* (`Location+`, `Beat+`, `Control+`, `Shot-Making+`)
-- [`t20-teams.parquet`](https://data.inthegame.blog/cricket/t20-teams.parquet), [`odi-teams.parquet`](https://data.inthegame.blog/cricket/odi-teams.parquet), [`test-teams.parquet`](https://data.inthegame.blog/cricket/test-teams.parquet) — Team BOUNCER ratings & components
-- [`t20-venues.parquet`](https://data.inthegame.blog/cricket/t20-venues.parquet), [`odi-venues.parquet`](https://data.inthegame.blog/cricket/odi-venues.parquet), [`test-venues.parquet`](https://data.inthegame.blog/cricket/test-venues.parquet) — Venue scoring indices
-- [`predictions.parquet`](https://data.inthegame.blog/cricket/predictions.parquet), [`t20_props_predictions.parquet`](https://data.inthegame.blog/cricket/t20_props_predictions.parquet) — Daily match & T20 player prop forecasts
+- [`player-ratings-v3.parquet`](https://data.inthegame.blog/cricket/player-ratings-v3.parquet) - BOUNCER v3 opponent- & competition-adjusted ratings across 6 pools (Men's & Women's T20, ODI, Test)
+- [`impact-ratings.parquet`](https://data.inthegame.blog/cricket/impact-ratings.parquet) - Causal ball-level RAA/WAA & phase splits
+- [`fielding-ratings.parquet`](https://data.inthegame.blog/cricket/fielding-ratings.parquet) - `xCatch` catching & ground-fielding runs saved (1999-present)
+- [`hawkeye-skill.parquet`](https://data.inthegame.blog/cricket/hawkeye-skill.parquet) - Dual-track Hawkeye *Stuff+* (`Location+`, `Beat+`, `Control+`, `Shot-Making+`)
+- [`t20-teams.parquet`](https://data.inthegame.blog/cricket/t20-teams.parquet), [`odi-teams.parquet`](https://data.inthegame.blog/cricket/odi-teams.parquet), [`test-teams.parquet`](https://data.inthegame.blog/cricket/test-teams.parquet) - Team BOUNCER ratings & components
+- [`t20-venues.parquet`](https://data.inthegame.blog/cricket/t20-venues.parquet), [`odi-venues.parquet`](https://data.inthegame.blog/cricket/odi-venues.parquet), [`test-venues.parquet`](https://data.inthegame.blog/cricket/test-venues.parquet) - Venue scoring indices
+- [`predictions.parquet`](https://data.inthegame.blog/cricket/predictions.parquet), [`t20_props_predictions.parquet`](https://data.inthegame.blog/cricket/t20_props_predictions.parquet) - Daily match & T20 player prop forecasts
 
 ---
 
@@ -104,11 +104,11 @@ GitHub Actions workflows keep the datasets fresh automatically:
 ## Data Sources
 
 - **ESPNcricinfo** play-by-ball archives (1999–present) & Hawkeye tracking
-- **[Cricsheet](https://cricsheet.org)** — Open cricket data under ODC-BY license
-- **Fox Sports** — Australian domestic competitions
+- **[Cricsheet](https://cricsheet.org)** - Open cricket data under ODC-BY license
+- **Fox Sports** - Australian domestic competitions
 
 ## Related
 
-- **[inthegame.blog/cricket](https://inthegame.blog/cricket/)** — Live player ratings, impact ratings, match predictions & simulator
-- **[peteowen1/bouncer](https://github.com/peteowen1/bouncer)** — Cricket analytics R package
-- **[Package Documentation](https://peteowen1.github.io/bouncer/)** — Function reference & vignettes
+- **[inthegame.blog/cricket](https://inthegame.blog/cricket/)** - Live player ratings, impact ratings, match predictions & simulator
+- **[peteowen1/bouncer](https://github.com/peteowen1/bouncer)** - Cricket analytics R package
+- **[Package Documentation](https://peteowen1.github.io/bouncer/)** - Function reference & vignettes
