@@ -1,141 +1,114 @@
 # bouncerdata
 
-Data repository for the [bouncer](https://github.com/peteowen1/bouncer) cricket analytics R package.
+Open ball-by-ball cricket datasets (**Parquet**) and daily automated data pipelines powering the **[bouncer](https://github.com/peteowen1/bouncer)** R package and **[inthegame.blog/cricket](https://inthegame.blog/cricket/)**.
 
-## Relationship to bouncer Package
+- **Browse live player ratings, stats, predictions & simulator:** **[inthegame.blog/cricket](https://inthegame.blog/cricket/)**
+- **Download Parquet datasets directly:** **[GitHub Releases](https://github.com/peteowen1/bouncerdata/releases)**
+- **R package & models:** **[peteowen1/bouncer](https://github.com/peteowen1/bouncer)**
 
-This repository stores the cricket database and trained models. The `bouncer` R package manages all data operations:
+---
+
+## Quick Start: Query Open Cricket Data (No Scraping or API Key)
+
+Every dataset is published as a public Parquet file readable directly over HTTPS in Python, DuckDB, or R.
+
+### Python (DuckDB)
+
+```python
+import duckdb
+
+# 1. Query BOUNCER v3 player ratings (T20, ODI, Test — Men's & Women's)
+ratings = duckdb.sql("""
+    SELECT rank_bat, player, country,
+           ROUND(bat_rating, 2) AS bat_rating,
+           ROUND(bouncer_rating, 2) AS bouncer_rating,
+           matches
+    FROM read_parquet('https://data.inthegame.blog/cricket/player-ratings-v3.parquet')
+    WHERE bucket = 't20-male' AND NOT provisional AND rank_bat IS NOT NULL
+    ORDER BY rank_bat
+    LIMIT 10
+""").df()
+
+# 2. Query ESPNcricinfo ball-by-ball archive (1999–present, 37k+ matches, 18.4M deliveries)
+espn_test = duckdb.sql("""
+    SELECT *
+    FROM read_parquet('https://github.com/peteowen1/bouncerdata/releases/download/espn-playbyplay/espn_balls_test_male.parquet')
+    LIMIT 1000
+""").df()
+
+# 3. Query Cricsheet ball-by-ball parquets (23.5k+ matches, 11.9M deliveries)
+t20_balls = duckdb.sql("""
+    SELECT *
+    FROM read_parquet('https://github.com/peteowen1/bouncerdata/releases/download/cricsheet/deliveries_T20_male.parquet')
+    LIMIT 1000
+""").df()
+```
+
+### R (`bouncer` Package)
 
 ```r
+# remotes::install_github("peteowen1/bouncer")
 library(bouncer)
 
-# Install data from GitHub releases (recommended)
-install_parquets_from_release()
+# Zero-setup remote loading from GitHub Releases
+get_remote_tables()
+matches <- load_matches(match_type = "T20", gender = "male", source = "remote")
+balls   <- load_deliveries(match_type = "T20", gender = "male", source = "remote")
+players <- load_players(source = "remote")
 
-# Or download fresh from Cricsheet
-install_bouncer_data(formats = c("t20", "odi"))
-
-# Query the database
-matches <- query_matches(match_type = "t20", season = "2024")
+# Or build a full local DuckDB database from Cricsheet
+install_all_bouncer_data()
 ```
 
-**You don't need to interact with this directory directly** - use bouncer's helper functions.
+---
 
-## Contents
+## Available Datasets
 
-| File/Directory | Size | Description |
-|----------------|------|-------------|
-| `bouncer.duckdb` | ~22 GB (as of 2026-09-17) | Main DuckDB database |
-| `models/` | ~50 MB | Trained XGBoost models (.ubj, .rds) |
-| `fox_cricket/` | ~100 MB | Fox Sports ball-by-ball data |
-| `parquet/` | Variable | Exported parquet files for releases |
+### GitHub Releases ([`peteowen1/bouncerdata/releases`](https://github.com/peteowen1/bouncerdata/releases))
 
-## Database Overview
+| Release Tag | Coverage | Key Assets | Updated |
+|-------------|----------|------------|---------|
+| **[`espn-playbyplay`](https://github.com/peteowen1/bouncerdata/releases/tag/espn-playbyplay)** | **37,100+ matches · 18.4M deliveries** (1999–present) | `espn_balls_{test,odi,t20i,t20_club,fc,od_club}_{male,female}.parquet`, `espn_matches.parquet`, `espn_players.parquet`, `espn_squads.parquet`, `fielding-ratings.parquet`, `hawkeye-skill.parquet` | Daily (automated) |
+| **[`cricsheet`](https://github.com/peteowen1/bouncerdata/releases/tag/cricsheet)** | **23,500+ matches · 11.9M deliveries** ([Cricsheet](https://cricsheet.org)) | `deliveries_{T20,ODI,Test,IT20,ODM,MDM}_{male,female}.parquet`, `matches.parquet`, `players.parquet`, `match_innings.parquet`, `innings_powerplays.parquet` | Automated |
+| **[`cricinfo`](https://github.com/peteowen1/bouncerdata/releases/tag/cricinfo)** | Hawkeye tracking bundles | Per-format Hawkeye pitch/wagon/shot-control parquets | Daily (automated) |
+| **[`foxsports`](https://github.com/peteowen1/bouncerdata/releases/tag/foxsports)** | Australian domestic | BBL / WBBL / Sheffield Shield ball-by-ball parquets | Daily (automated) |
+| **[`predictions-latest`](https://github.com/peteowen1/bouncerdata/releases/tag/predictions-latest)** | Upcoming fixtures | `predictions.parquet` / `.csv`, `t20_props_predictions.parquet` / `.csv` | Daily (automated) |
+| **[`player-rating-v2`](https://github.com/peteowen1/bouncerdata/releases/tag/player-rating-v2)** | Historical ratings | `player_rating_v2.parquet`, `player_value_v2.parquet`, `player_rating_history.parquet` | Pipeline release |
+| **[`causal-ball-onnx-v1`](https://github.com/peteowen1/bouncerdata/releases/tag/causal-ball-onnx-v1)** | Ball outcome ONNX | `bouncer_causal_ball_v1.onnx` + metadata | Model release |
 
-The DuckDB database contains cricket data from [Cricsheet](https://cricsheet.org) and Fox Sports:
+### Pre-Computed Analytics Parquets (`data.inthegame.blog/cricket/`)
 
-### Core Tables
+The live web app at **[inthegame.blog/cricket](https://inthegame.blog/cricket/)** reads directly from public Cloudflare R2 Parquet files, which you can also query with DuckDB, Polars, Pandas, or Arrow:
 
-| Table | ~Rows | Description |
-|-------|-------|-------------|
-| `matches` | 15,000+ | Match metadata - teams, venue, outcome, officials |
-| `deliveries` | 10,900,000+ | Ball-by-ball data - runs, wickets, extras, context |
-| `players` | 25,000+ | Player registry - name, country, DOB, styles |
-| `match_innings` | 50,000+ | Innings summaries - totals, declarations, targets |
-| `innings_powerplays` | 30,000+ | Powerplay periods per innings |
+- [`player-ratings-v3.parquet`](https://data.inthegame.blog/cricket/player-ratings-v3.parquet) — BOUNCER v3 opponent- & competition-adjusted ratings across 6 pools (Men's & Women's T20, ODI, Test)
+- [`impact-ratings.parquet`](https://data.inthegame.blog/cricket/impact-ratings.parquet) — Causal ball-level RAA/WAA & phase splits
+- [`fielding-ratings.parquet`](https://data.inthegame.blog/cricket/fielding-ratings.parquet) — `xCatch` catching & ground-fielding runs saved (1999–present)
+- [`hawkeye-skill.parquet`](https://data.inthegame.blog/cricket/hawkeye-skill.parquet) — Dual-track Hawkeye *Stuff+* (`Location+`, `Beat+`, `Control+`, `Shot-Making+`)
+- [`t20-teams.parquet`](https://data.inthegame.blog/cricket/t20-teams.parquet), [`odi-teams.parquet`](https://data.inthegame.blog/cricket/odi-teams.parquet), [`test-teams.parquet`](https://data.inthegame.blog/cricket/test-teams.parquet) — Team BOUNCER ratings & components
+- [`t20-venues.parquet`](https://data.inthegame.blog/cricket/t20-venues.parquet), [`odi-venues.parquet`](https://data.inthegame.blog/cricket/odi-venues.parquet), [`test-venues.parquet`](https://data.inthegame.blog/cricket/test-venues.parquet) — Venue scoring indices
+- [`predictions.parquet`](https://data.inthegame.blog/cricket/predictions.parquet), [`t20_props_predictions.parquet`](https://data.inthegame.blog/cricket/t20_props_predictions.parquet) — Daily match & T20 player prop forecasts
 
-### Rating & Skill Tables
+---
 
-| Table | Description |
-|-------|-------------|
-| `{gender}_{format}_3way_elo` | 3-way ELO ratings, e.g. `mens_t20_3way_elo` (the unprefixed `{format}_3way_elo` names are legacy and unpopulated) |
-| `t20/odi/test_player_skill` | Per-delivery player skill indices |
-| `t20/odi/test_team_skill` | Per-delivery team skill indices |
-| `t20/odi/test_venue_skill` | Per-delivery venue characteristics |
+## Automated Pipelines
 
-### Projection & Prediction Tables
+GitHub Actions workflows keep the datasets fresh automatically:
 
-| Table | Description |
-|-------|-------------|
-| `t20/odi/test_score_projection` | Per-delivery score projections |
-| `projection_params` | Optimized projection parameters |
-| `pre_match_features` | Features for pre-match prediction models |
-| `pre_match_predictions` | Model predictions with outcomes |
-| `simulation_results` | Monte Carlo simulation outputs |
-
-**Full schema documentation:** See bouncer's [database-schema vignette](https://peteowen1.github.io/bouncer/articles/database-schema.html)
-
-## GitHub Releases
-
-Data is distributed via GitHub Releases with these tags:
-
-| Tag | Content | Updated |
-|-----|---------|---------|
-| `cricsheet` | Cricsheet parquet files + manifest.json | Daily (automated) |
-| `foxsports` | Fox Sports combined parquets per format | Daily (automated) |
-| `cricinfo` | Cricinfo per-match tables (balls, match metadata, innings scorecards) plus combined bundles | Daily (automated) |
-| `player_rating` | Per-delivery player skill indices for all formats | After pipeline run |
-| `team_rating` | Per-delivery team skill indices for all formats | After pipeline run |
-| `venue_rating` | Per-delivery venue skill indices for all formats | After pipeline run |
-| `core` | Full database exports (matches, deliveries, players) | Manual |
-| `predictions-cache` | Cached pipeline aggregates for GHA predictions | Uploaded from bouncer |
-
-Other tags exist for the blog build (e.g. `player-rating-v2`, `player-rating-tsa`, `player_details`, `predictions-latest`); see `CLAUDE.md`.
-
-### Parquet File Naming
-
-Deliveries and matches are partitioned by format and gender:
-- `deliveries_T20_male.parquet`
-- `deliveries_Test_female.parquet`
-- `matches_ODI_male.parquet`
-
-Core files: `players.parquet`, `team_elo.parquet`, `manifest.json`
-
-## Automated Data Updates
-
-GitHub Actions workflows run daily:
-
-| Workflow | Schedule | Purpose |
-|----------|----------|---------|
-| `cricsheet-daily.yml` | 7 AM UTC | Incremental Cricsheet sync |
-| `foxsports-daily.yml` | 10 AM UTC | Fox Sports scraping |
-| `cricinfo-daily.yml` | 12 PM UTC | ESPN Cricinfo ball-by-ball scraping |
-| `build-blog-data.yml` | Manual dispatch + after `predictions-complete`/Cricinfo Scrape | Aggregate skill data and upload to Cloudflare R2 for the blog |
-
-### Manual Triggers
-
-```bash
-# Trigger Cricsheet sync
-gh workflow run cricsheet-daily.yml --repo peteowen1/bouncerdata
-
-# Force full rebuild
-gh workflow run cricsheet-daily.yml --repo peteowen1/bouncerdata -f force_full_rebuild=true
-
-# Fox Sports specific formats
-gh workflow run foxsports-daily.yml --repo peteowen1/bouncerdata -f formats=BBL,TEST -f years=2024,2025
-```
+| Workflow | Purpose |
+|----------|---------|
+| `espn-daily.yml` | Daily ESPNcricinfo ball-by-ball sync, plus weekly `xCatch` fielding & Hawkeye *Stuff+* refreshes |
+| `cricinfo-daily.yml` | Daily Hawkeye ball-by-ball scraping |
+| `foxsports-daily.yml` | Daily Fox Sports Australian domestic scraping |
+| `build-blog-data.yml` | Aggregates ratings, stats, and predictions and syncs public Parquets to Cloudflare R2 |
 
 ## Data Sources
 
-- **Cricsheet**: [cricsheet.org](https://cricsheet.org) - Open cricket data under ODC-BY license
-- **Fox Sports**: Scraped via headless browser for Australian competitions
-
-## Local Development
-
-If working on the data pipeline:
-
-```bash
-# Export tables to parquet
-Rscript scripts/export_parquets.R
-
-# Upload to release
-RELEASE_TYPE=core Rscript scripts/upload_to_release.R
-```
+- **ESPNcricinfo** play-by-ball archives (1999–present) & Hawkeye tracking
+- **[Cricsheet](https://cricsheet.org)** — Open cricket data under ODC-BY license
+- **Fox Sports** — Australian domestic competitions
 
 ## Related
 
-- [bouncer package](https://github.com/peteowen1/bouncer) - Cricket analytics R package
-- [Documentation](https://peteowen1.github.io/bouncer/) - Full package documentation
-- [Getting Started](https://peteowen1.github.io/bouncer/articles/getting-started.html) - Installation and first steps
-- [Database Schema](https://peteowen1.github.io/bouncer/articles/database-schema.html) - Complete table reference
-- [Function Reference](https://peteowen1.github.io/bouncer/reference/) - All exported functions
+- **[inthegame.blog/cricket](https://inthegame.blog/cricket/)** — Live player ratings, impact ratings, match predictions & simulator
+- **[peteowen1/bouncer](https://github.com/peteowen1/bouncer)** — Cricket analytics R package
+- **[Package Documentation](https://peteowen1.github.io/bouncer/)** — Function reference & vignettes
