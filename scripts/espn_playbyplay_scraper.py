@@ -387,55 +387,78 @@ def scrape_match(mid: str, max_innings: int = 4):
 
 
 def combine_format(fg: str, output_dir: Path, merge_bundle: Path | None = None):
-    """Combine all per-match ball parquets (optionally merging an existing bundle) into one bundle."""
+    """Combine all per-match ball parquets (optionally merging an existing bundle) into one bundle.
+
+    Streams directly from Parquet to Parquet via disk-backed DuckDB so large bundles
+    (e.g. 9M+ row espn_balls_fc_male.parquet) never materialize 3x Arrow copies in RAM
+    and never OOM-kill 7 GB GitHub Actions runners.
+    """
+    import tempfile
+    import duckdb
+
     in_dir = output_dir / fg
     comb_dir = output_dir / "combined"
     comb_dir.mkdir(parents=True, exist_ok=True)
     files = sorted(in_dir.glob("*_balls.parquet"))
 
-    tables = []
+    src_paths: list[str] = []
     prev_rows = 0
     if merge_bundle and merge_bundle.exists():
-        prev_tbl = pq.read_table(merge_bundle)
-        prev_rows = prev_tbl.num_rows
-        tables.append(prev_tbl)
-        print(f"Loaded existing bundle {merge_bundle} ({prev_rows:,} rows)")
+        prev_rows = pq.read_metadata(merge_bundle).num_rows
+        src_paths.append(str(merge_bundle.resolve()))
+        print(f"Found existing bundle {merge_bundle} ({prev_rows:,} rows)")
 
     for f in files:
-        tables.append(pq.read_table(f))
+        src_paths.append(str(f.resolve()))
 
-    if not tables:
+    if not src_paths:
         print(f"No files to combine in {in_dir}")
         return
 
-    combined = pa.concat_tables(tables, promote_options="permissive")
-    # Deduplicate by (match_id, id) using DuckDB in-memory (fast & low RAM)
-    import duckdb
-    con = duckdb.connect()
-    con.register("raw_balls", combined)
-    dedup = con.execute("""
-        SELECT * EXCLUDE (rn)
-        FROM (
-            SELECT *, ROW_NUMBER() OVER (PARTITION BY match_id, id ORDER BY sequence) AS rn
-            FROM raw_balls
-        )
-        WHERE rn = 1
-        ORDER BY match_id, innings_number, sequence
-    """).to_arrow_table()
-    n_matches = con.execute("SELECT COUNT(DISTINCT match_id) FROM raw_balls").fetchone()[0]
-    con.close()
-
-    if prev_rows > 0 and dedup.num_rows < prev_rows:
-        raise RuntimeError(
-            f"Shrink guard tripped for {fg}: merged rows ({dedup.num_rows:,}) < previous ({prev_rows:,})"
-        )
-
     out_path = comb_dir / f"espn_balls_{fg}.parquet"
     tmp = out_path.with_suffix(".parquet.tmp")
-    pq.write_table(dedup, tmp, compression="zstd")
+    sql_paths = ", ".join("'" + p.replace("\\", "/").replace("'", "''") + "'" for p in src_paths)
+    tmp_sql = str(tmp.resolve()).replace("\\", "/").replace("'", "''")
+
+    with tempfile.TemporaryDirectory(dir=comb_dir, prefix=f".duckdb_{fg}_") as tmp_dir:
+        db_path = Path(tmp_dir) / "combine.duckdb"
+        spill_dir = str(Path(tmp_dir).resolve()).replace("\\", "/").replace("'", "''")
+        con = duckdb.connect(str(db_path))
+        try:
+            con.execute("SET memory_limit = '3GB'")
+            con.execute("SET preserve_insertion_order = false")
+            con.execute("SET threads = 2")
+            con.execute(f"SET temp_directory = '{spill_dir}'")
+            con.execute(
+                f"""
+                COPY (
+                    SELECT * EXCLUDE (rn)
+                    FROM (
+                        SELECT *,
+                               ROW_NUMBER() OVER (PARTITION BY match_id, id ORDER BY sequence) AS rn
+                        FROM read_parquet([{sql_paths}], union_by_name=true)
+                    )
+                    WHERE rn = 1
+                    ORDER BY match_id, innings_number, sequence
+                ) TO '{tmp_sql}' (FORMAT PARQUET, COMPRESSION ZSTD)
+                """
+            )
+            n_matches = con.execute(
+                f"SELECT COUNT(DISTINCT match_id) FROM read_parquet('{tmp_sql}')"
+            ).fetchone()[0]
+        finally:
+            con.close()
+
+    new_rows = pq.read_metadata(tmp).num_rows
+    if prev_rows > 0 and new_rows < prev_rows:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Shrink guard tripped for {fg}: merged rows ({new_rows:,}) < previous ({prev_rows:,})"
+        )
+
     tmp.replace(out_path)
     print(
-        f"Combined {n_matches:,} matches ({dedup.num_rows:,} balls, +{dedup.num_rows - prev_rows:,} new) "
+        f"Combined {n_matches:,} matches ({new_rows:,} balls, +{new_rows - prev_rows:,} new) "
         f"-> {out_path} ({out_path.stat().st_size/1e6:.1f} MB)"
     )
 
