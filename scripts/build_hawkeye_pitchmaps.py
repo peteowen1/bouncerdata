@@ -111,32 +111,66 @@ def _load_from_duckdb(db_path: Path) -> duckdb.DuckDBPyConnection:
     con = duckdb.connect()
     con.execute(f"ATTACH '{db_path.as_posix()}' AS src (READ_ONLY)")
     con.execute("""
+        CREATE TEMP TABLE _pstyle AS
+        SELECT * EXCLUDE (rn) FROM (
+            SELECT
+                CAST(player_id AS VARCHAR) AS player_id,
+                CASE
+                    WHEN LOWER(COALESCE(batting_style, '')) LIKE '%right%' OR LOWER(TRIM(COALESCE(batting_style, ''))) = 'rhb' THEN 'RHB'
+                    WHEN LOWER(COALESCE(batting_style, '')) LIKE '%left%'  OR LOWER(TRIM(COALESCE(batting_style, ''))) = 'lhb' THEN 'LHB'
+                    ELSE NULL
+                END AS bat_hand,
+                CASE
+                    WHEN LOWER(COALESCE(bowling_style, '')) LIKE '%offbreak%'
+                      OR LOWER(COALESCE(bowling_style, '')) LIKE '%orthodox%'
+                      OR LOWER(COALESCE(bowling_style, '')) LIKE '%legbreak%'
+                      OR LOWER(COALESCE(bowling_style, '')) LIKE '%wrist-spin%'
+                      OR LOWER(COALESCE(bowling_style, '')) LIKE '%spin%'
+                      OR LOWER(COALESCE(bowling_style, '')) LIKE '%slow%'
+                      OR LOWER(TRIM(COALESCE(bowling_style, ''))) IN ('ob','sla','lb','lbg','lws','rs','ls','rab')
+                      THEN 'SPIN'
+                    WHEN LOWER(COALESCE(bowling_style, '')) LIKE '%fast%'
+                      OR LOWER(COALESCE(bowling_style, '')) LIKE '%medium%'
+                      OR LOWER(TRIM(COALESCE(bowling_style, ''))) IN ('rm','rmf','rfm','rf','lfm','lm','lmf','lf','rsm','lsm')
+                      THEN 'PACE'
+                    ELSE NULL
+                END AS bowl_cat,
+                ROW_NUMBER() OVER (PARTITION BY CAST(player_id AS VARCHAR) ORDER BY LENGTH(COALESCE(full_name, '')) DESC) AS rn
+            FROM src.cricinfo_unified.players
+            WHERE player_id IS NOT NULL
+        ) WHERE rn = 1
+    """)
+    con.execute("""
         CREATE TEMP TABLE _hk_balls AS
         SELECT
-            CAST(batter_id AS VARCHAR) AS batter_id,
-            CAST(bowler_id AS VARCHAR) AS bowler_id,
+            CAST(d.batter_id AS VARCHAR) AS batter_id,
+            CAST(d.bowler_id AS VARCHAR) AS bowler_id,
             CASE
-                WHEN UPPER(COALESCE(match_type, '')) IN ('T20', 'IT20', 'T20I') THEN 'T20'
-                WHEN UPPER(COALESCE(match_type, '')) IN ('ODI', 'ODM') THEN 'ODI'
-                WHEN UPPER(COALESCE(match_type, '')) IN ('TEST', 'MDM') THEN 'TEST'
+                WHEN UPPER(COALESCE(d.match_type, '')) IN ('T20', 'IT20', 'T20I') THEN 'T20'
+                WHEN UPPER(COALESCE(d.match_type, '')) IN ('ODI', 'ODM') THEN 'ODI'
+                WHEN UPPER(COALESCE(d.match_type, '')) IN ('TEST', 'MDM') THEN 'TEST'
                 ELSE 'OTHER'
             END AS fmt,
-            COALESCE(runs_batter, 0)::INTEGER AS runs_batter,
-            COALESCE(runs_total, 0)::INTEGER AS runs_total,
-            COALESCE(wides, 0)::INTEGER AS wides,
-            COALESCE(is_four, FALSE)::BOOLEAN AS is_four,
-            COALESCE(is_six, FALSE)::BOOLEAN AS is_six,
-            COALESCE(is_wicket, FALSE)::BOOLEAN AS is_wicket,
-            LOWER(COALESCE(wicket_kind, '')) AS wicket_kind,
-            TRY_CAST(wagon_zone AS INTEGER) AS wagon_zone,
-            UPPER(TRIM(CAST(pitch_line AS VARCHAR))) AS pitch_line,
-            UPPER(TRIM(CAST(pitch_length AS VARCHAR))) AS pitch_length,
-            UPPER(TRIM(CAST(shot_type AS VARCHAR))) AS shot_type,
-            TRY_CAST(shot_control AS INTEGER) AS shot_control
-        FROM src.cricinfo_unified.deliveries
-        WHERE (pitch_line IS NOT NULL AND pitch_length IS NOT NULL)
-           OR wagon_zone IS NOT NULL
-           OR shot_type IS NOT NULL
+            COALESCE(d.runs_batter, 0)::INTEGER AS runs_batter,
+            COALESCE(d.runs_total, 0)::INTEGER AS runs_total,
+            COALESCE(d.wides, 0)::INTEGER AS wides,
+            COALESCE(d.is_four, FALSE)::BOOLEAN AS is_four,
+            COALESCE(d.is_six, FALSE)::BOOLEAN AS is_six,
+            COALESCE(d.is_wicket, FALSE)::BOOLEAN AS is_wicket,
+            LOWER(COALESCE(d.wicket_kind, '')) AS wicket_kind,
+            TRY_CAST(d.wagon_zone AS INTEGER) AS wagon_zone,
+            UPPER(TRIM(CAST(d.pitch_line AS VARCHAR))) AS pitch_line,
+            UPPER(TRIM(CAST(d.pitch_length AS VARCHAR))) AS pitch_length,
+            UPPER(TRIM(CAST(d.shot_type AS VARCHAR))) AS shot_type,
+            TRY_CAST(d.shot_control AS INTEGER) AS shot_control,
+            pt.bat_hand AS batter_hand,
+            pb.bowl_cat AS bowler_cat
+        FROM src.cricinfo_unified.deliveries d
+        LEFT JOIN _pstyle pt ON pt.player_id = CAST(d.batter_id AS VARCHAR)
+        LEFT JOIN _pstyle pb ON pb.player_id = CAST(d.bowler_id AS VARCHAR)
+        WHERE (d.pitch_line IS NOT NULL AND d.pitch_length IS NOT NULL)
+           OR d.wagon_zone IS NOT NULL
+           OR d.shot_type IS NOT NULL
     """)
     return con
 
@@ -219,16 +253,60 @@ def _load_from_parquets(hawkeye_dir: Path, espn_dir: Path) -> duckdb.DuckDBPyCon
         """)
 
     con.execute("CREATE TEMP TABLE _joined AS " + "\nUNION ALL\n".join(sels))
+    ep_path = espn_dir / "espn_players.parquet"
+    if ep_path.exists():
+        ep_cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{ep_path.as_posix()}')").fetchall()}
+        bs_e = "CAST(batting_style AS VARCHAR)" if "batting_style" in ep_cols else "CAST(NULL AS VARCHAR)"
+        ws_e = "CAST(bowling_style AS VARCHAR)" if "bowling_style" in ep_cols else "CAST(NULL AS VARCHAR)"
+        con.execute(f"""
+            CREATE TEMP TABLE _pstyle AS
+            SELECT * EXCLUDE (rn) FROM (
+                SELECT
+                    CAST(player_id AS VARCHAR) AS player_id,
+                    CASE
+                        WHEN LOWER(COALESCE({bs_e}, '')) LIKE '%right%' OR LOWER(TRIM(COALESCE({bs_e}, ''))) = 'rhb' THEN 'RHB'
+                        WHEN LOWER(COALESCE({bs_e}, '')) LIKE '%left%'  OR LOWER(TRIM(COALESCE({bs_e}, ''))) = 'lhb' THEN 'LHB'
+                        ELSE NULL
+                    END AS bat_hand,
+                    CASE
+                        WHEN LOWER(COALESCE({ws_e}, '')) LIKE '%offbreak%'
+                          OR LOWER(COALESCE({ws_e}, '')) LIKE '%orthodox%'
+                          OR LOWER(COALESCE({ws_e}, '')) LIKE '%legbreak%'
+                          OR LOWER(COALESCE({ws_e}, '')) LIKE '%wrist-spin%'
+                          OR LOWER(COALESCE({ws_e}, '')) LIKE '%spin%'
+                          OR LOWER(COALESCE({ws_e}, '')) LIKE '%slow%'
+                          OR LOWER(TRIM(COALESCE({ws_e}, ''))) IN ('ob','sla','lb','lbg','lws','rs','ls','rab')
+                          THEN 'SPIN'
+                        WHEN LOWER(COALESCE({ws_e}, '')) LIKE '%fast%'
+                          OR LOWER(COALESCE({ws_e}, '')) LIKE '%medium%'
+                          OR LOWER(TRIM(COALESCE({ws_e}, ''))) IN ('rm','rmf','rfm','rf','lfm','lm','lmf','lf','rsm','lsm')
+                          THEN 'PACE'
+                        ELSE NULL
+                    END AS bowl_cat,
+                    ROW_NUMBER() OVER (PARTITION BY CAST(player_id AS VARCHAR) ORDER BY LENGTH(COALESCE({ws_e}, '')) DESC) AS rn
+                FROM read_parquet('{ep_path.as_posix()}')
+                WHERE player_id IS NOT NULL
+            ) WHERE rn = 1
+        """)
+    else:
+        con.execute("CREATE TEMP TABLE _pstyle (player_id VARCHAR, bat_hand VARCHAR, bowl_cat VARCHAR)")
+
     con.execute("""
         CREATE TEMP TABLE _hk_balls AS
-        SELECT * EXCLUDE (rn, match_id, innings, over_number, ball) FROM (
+        SELECT d.* EXCLUDE (rn, match_id, innings, over_number, ball),
+               pt.bat_hand AS batter_hand,
+               pb.bowl_cat AS bowler_cat
+        FROM (
             SELECT *,
                    ROW_NUMBER() OVER (
                        PARTITION BY match_id, innings, over_number, ball
                        ORDER BY CASE WHEN fmt = 'TEST' THEN 0 WHEN fmt = 'ODI' THEN 1 ELSE 2 END
                    ) AS rn
             FROM _joined
-        ) WHERE rn = 1
+        ) d
+        LEFT JOIN _pstyle pt ON pt.player_id = d.batter_id
+        LEFT JOIN _pstyle pb ON pb.player_id = d.bowler_id
+        WHERE d.rn = 1
     """)
     return con
 
@@ -386,6 +464,79 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
     for pid, cells in bat_all_map.items():
         bat_fmt_map[pid]["ALL"] = cells
 
+    # 7. Bowling pitchmap by format x opponent batter hand (RHB / LHB)
+    bowl_mu_rows = con.execute("""
+        SELECT
+            bowler_id AS player_id,
+            fmt,
+            batter_hand AS matchup,
+            pitch_length,
+            pitch_line,
+            COUNT(*)::INTEGER AS b,
+            SUM(runs_total)::INTEGER AS r,
+            COUNT(*) FILTER (WHERE is_wicket AND wicket_kind NOT IN ('run out','retired out','retired hurt','retired not out','obstructing the field','timed out','handled the ball'))::INTEGER AS w,
+            COUNT(*) FILTER (WHERE is_four)::INTEGER AS f4,
+            COUNT(*) FILTER (WHERE is_six)::INTEGER AS s6,
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_control = 2)::INTEGER AS fs,
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_control IN (1, 2))::INTEGER AS cn
+        FROM _hk_balls
+        WHERE bowler_id IS NOT NULL AND bowler_id <> ''
+          AND batter_hand IN ('RHB', 'LHB')
+          AND pitch_length IN ('SHORT','SHORT_OF_A_GOOD_LENGTH','GOOD_LENGTH','FULL','YORKER','FULL_TOSS')
+          AND pitch_line IN ('WIDE_OUTSIDE_OFFSTUMP','OUTSIDE_OFFSTUMP','ON_THE_STUMPS','DOWN_LEG','WIDE_DOWN_LEG')
+        GROUP BY 1, 2, 3, 4, 5
+    """).fetchall()
+    bowl_mu_map: dict[str, dict[str, dict[str, list[int]]]] = defaultdict(lambda: defaultdict(dict))
+    for pid, fmt, mu, plen, plin, b, r, w, f4, s6, fs, cn in bowl_mu_rows:
+        key = f"{plen}|{plin}"
+        tup = [int(b), int(r), int(w), int(f4), int(s6), int(fs), int(cn)]
+        if fmt in ("TEST", "ODI", "T20"):
+            bowl_mu_map[pid][f"{fmt}|{mu}"][key] = tup
+        all_k = f"ALL|{mu}"
+        prev = bowl_mu_map[pid][all_k].get(key)
+        if prev is None:
+            bowl_mu_map[pid][all_k][key] = list(tup)
+        else:
+            for i in range(7):
+                prev[i] += tup[i]
+
+    # 8. Batting pitchmap by format x opponent bowler type (PACE / SPIN)
+    bat_mu_rows = con.execute("""
+        SELECT
+            batter_id AS player_id,
+            fmt,
+            bowler_cat AS matchup,
+            pitch_length,
+            pitch_line,
+            COUNT(*)::INTEGER AS b,
+            SUM(runs_batter)::INTEGER AS r,
+            COUNT(*) FILTER (WHERE is_wicket AND wicket_kind NOT IN ('run out','retired out','retired hurt','retired not out','obstructing the field','timed out','handled the ball'))::INTEGER AS w,
+            COUNT(*) FILTER (WHERE is_four)::INTEGER AS f4,
+            COUNT(*) FILTER (WHERE is_six)::INTEGER AS s6,
+            COUNT(*) FILTER (WHERE shot_control = 2)::INTEGER AS fs,
+            COUNT(*) FILTER (WHERE shot_control IN (1, 2))::INTEGER AS cn
+        FROM _hk_balls
+        WHERE batter_id IS NOT NULL AND batter_id <> ''
+          AND wides = 0
+          AND bowler_cat IN ('PACE', 'SPIN')
+          AND pitch_length IN ('SHORT','SHORT_OF_A_GOOD_LENGTH','GOOD_LENGTH','FULL','YORKER','FULL_TOSS')
+          AND pitch_line IN ('WIDE_OUTSIDE_OFFSTUMP','OUTSIDE_OFFSTUMP','ON_THE_STUMPS','DOWN_LEG','WIDE_DOWN_LEG')
+        GROUP BY 1, 2, 3, 4, 5
+    """).fetchall()
+    bat_mu_map: dict[str, dict[str, dict[str, list[int]]]] = defaultdict(lambda: defaultdict(dict))
+    for pid, fmt, mu, plen, plin, b, r, w, f4, s6, fs, cn in bat_mu_rows:
+        key = f"{plen}|{plin}"
+        tup = [int(b), int(r), int(w), int(f4), int(s6), int(fs), int(cn)]
+        if fmt in ("TEST", "ODI", "T20"):
+            bat_mu_map[pid][f"{fmt}|{mu}"][key] = tup
+        all_k = f"ALL|{mu}"
+        prev = bat_mu_map[pid][all_k].get(key)
+        if prev is None:
+            bat_mu_map[pid][all_k][key] = list(tup)
+        else:
+            for i in range(7):
+                prev[i] += tup[i]
+
     merged = pd.merge(bat_sum, bowl_sum, on="player_id", how="outer")
     for col in ("bat_balls", "bat_pitch_balls", "bat_ctrl_n", "bat_ctrl_ok", "bat_shot_n", "bat_att_n",
                 "bowl_balls", "bowl_pitch_balls", "bowl_ctrl_n", "bowl_fs_n"):
@@ -414,6 +565,8 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
             "pitch_json": json.dumps(bowl_legacy_map.get(pid, {}), separators=(",", ":")),
             "bowl_pitch_fmt_json": json.dumps(dict(bowl_fmt_map.get(pid, {})), separators=(",", ":")),
             "bat_pitch_fmt_json": json.dumps(dict(bat_fmt_map.get(pid, {})), separators=(",", ":")),
+            "bowl_pitch_matchup_json": json.dumps(dict(bowl_mu_map.get(pid, {})), separators=(",", ":")),
+            "bat_pitch_matchup_json": json.dumps(dict(bat_mu_map.get(pid, {})), separators=(",", ":")),
         })
 
     return pd.DataFrame(rows)
