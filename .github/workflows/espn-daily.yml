@@ -227,3 +227,11 @@ jobs:
           if [ -f "blog/hawkeye-skill.parquet" ]; then
             gh release upload espn-playbyplay "blog/hawkeye-skill.parquet" --clobber
           fi
+          python scripts/build_hawkeye_pitchmaps.py \
+            --unified-db "" \
+            --hawkeye-dir espn_playbyplay/hawkeye_bundles \
+            --espn-dir espn_playbyplay/combined \
+            --out blog/player-hawkeye.parquet
+          if [ -f "blog/player-hawkeye.parquet" ]; then
+            gh release upload espn-playbyplay "blog/player-hawkeye.parquet" --clobber
+          fi
