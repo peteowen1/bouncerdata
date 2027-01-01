@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""Build per-player Hawkeye visual profiles & interactive Line x Length Pitchmaps.
+
+Produces SNAPPY-compressed, player_id-sorted `player-hawkeye.parquet` (128-row
+groups for fast hyparquet filter pushdown in browser) keyed by canonical ESPN
+numeric `player_id` matching `player-ratings-v3.parquet` and `hawkeye-skill.parquet`.
+
+Each row contains:
+  - player_id: ESPN numeric ID (VARCHAR)
+  - bat_balls, bat_pitch_balls, bat_ctrl_pct, bat_att_pct
+  - bowl_balls, bowl_pitch_balls, bowl_fs_pct
+  - wagon_json: career 8-sector wagon wheel {"1": [balls, runs, fours, sixes], ...}
+  - shots_json: top 8 batting shot types [{"s": ..., "b": ..., "r": ..., "fs": ...}, ...]
+  - pitch_json: career bowling pitch map {"LEN|LINE": [balls, runs, wkts]} (legacy compat)
+  - bowl_pitch_fmt_json: per-format ("ALL","TEST","ODI","T20") bowling length x line cells
+      {"ALL": {"GOOD_LENGTH|OUTSIDE_OFFSTUMP": [b, runs, wkts, fours, sixes, false_shots, ctrl_b]}}
+  - bat_pitch_fmt_json: per-format ("ALL","TEST","ODI","T20") batting length x line cells
+      (same 7-int cell tuple on legal non-wide balls faced)
+
+Usage:
+  # Local (against bouncer.duckdb or unified_cricinfo.duckdb)
+  python scripts/build_hawkeye_pitchmaps.py \
+      --unified-db bouncer.duckdb \
+      --out blog/player-hawkeye.parquet
+
+  # CI (against cricinfo_balls_*.parquet + espn_balls_*.parquet)
+  python scripts/build_hawkeye_pitchmaps.py \
+      --unified-db "" \
+      --hawkeye-dir espn_playbyplay/hawkeye_bundles \
+      --espn-dir espn_playbyplay/combined \
+      --out blog/player-hawkeye.parquet
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from collections import defaultdict
+from pathlib import Path
+
+import duckdb
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+HAWKEYE_ESPN_BUCKETS = [
+    ("t20_club_male",   "T20"),
+    ("t20i_male",       "T20"),
+    ("t20_club_female", "T20"),
+    ("t20i_female",     "T20"),
+    ("odi_male",        "ODI"),
+    ("odi_female",      "ODI"),
+    ("test_male",       "TEST"),
+    ("test_female",     "TEST"),
+]
+
+VALID_LENGTHS = {
+    "SHORT",
+    "SHORT_OF_A_GOOD_LENGTH",
+    "GOOD_LENGTH",
+    "FULL",
+    "YORKER",
+    "FULL_TOSS",
+}
+
+VALID_LINES = {
+    "WIDE_OUTSIDE_OFFSTUMP",
+    "OUTSIDE_OFFSTUMP",
+    "ON_THE_STUMPS",
+    "DOWN_LEG",
+    "WIDE_DOWN_LEG",
+}
+
+DEFENSIVE_SHOTS = {
+    "DEFENDED",
+    "LEFT_ALONE",
+    "FORWARD_DEFENCE",
+    "BACKWARD_DEFENCE",
+    "NO_SHOT",
+    "PUSH",
+    "PADDED_AWAY",
+}
+
+NON_BOWLER_WKTS = {
+    "run out",
+    "retired out",
+    "retired hurt",
+    "retired not out",
+    "obstructing the field",
+    "timed out",
+    "handled the ball",
+}
+
+
+def _norm_fmt(match_type: str | None) -> str:
+    if not match_type:
+        return "OTHER"
+    m = str(match_type).strip().upper()
+    if m in ("T20", "IT20", "T20I"):
+        return "T20"
+    if m in ("ODI", "ODM"):
+        return "ODI"
+    if m in ("TEST", "MDM"):
+        return "TEST"
+    return "OTHER"
+
+
+def _load_from_duckdb(db_path: Path) -> duckdb.DuckDBPyConnection:
+    """Attach source DuckDB read-only and expose a normalized `_hk_balls` temp table."""
+    con = duckdb.connect()
+    con.execute(f"ATTACH '{db_path.as_posix()}' AS src (READ_ONLY)")
+    con.execute("""
+        CREATE TEMP TABLE _hk_balls AS
+        SELECT
+            CAST(batter_id AS VARCHAR) AS batter_id,
+            CAST(bowler_id AS VARCHAR) AS bowler_id,
+            CASE
+                WHEN UPPER(COALESCE(match_type, '')) IN ('T20', 'IT20', 'T20I') THEN 'T20'
+                WHEN UPPER(COALESCE(match_type, '')) IN ('ODI', 'ODM') THEN 'ODI'
+                WHEN UPPER(COALESCE(match_type, '')) IN ('TEST', 'MDM') THEN 'TEST'
+                ELSE 'OTHER'
+            END AS fmt,
+            COALESCE(runs_batter, 0)::INTEGER AS runs_batter,
+            COALESCE(runs_total, 0)::INTEGER AS runs_total,
+            COALESCE(wides, 0)::INTEGER AS wides,
+            COALESCE(is_four, FALSE)::BOOLEAN AS is_four,
+            COALESCE(is_six, FALSE)::BOOLEAN AS is_six,
+            COALESCE(is_wicket, FALSE)::BOOLEAN AS is_wicket,
+            LOWER(COALESCE(wicket_kind, '')) AS wicket_kind,
+            TRY_CAST(wagon_zone AS INTEGER) AS wagon_zone,
+            UPPER(TRIM(CAST(pitch_line AS VARCHAR))) AS pitch_line,
+            UPPER(TRIM(CAST(pitch_length AS VARCHAR))) AS pitch_length,
+            UPPER(TRIM(CAST(shot_type AS VARCHAR))) AS shot_type,
+            TRY_CAST(shot_control AS INTEGER) AS shot_control
+        FROM src.cricinfo_unified.deliveries
+        WHERE (pitch_line IS NOT NULL AND pitch_length IS NOT NULL)
+           OR wagon_zone IS NOT NULL
+           OR shot_type IS NOT NULL
+    """)
+    return con
+
+
+def _load_from_parquets(hawkeye_dir: Path, espn_dir: Path) -> duckdb.DuckDBPyConnection:
+    """Join cricinfo_balls_*.parquet onto espn_balls_*.parquet for canonical ESPN player IDs."""
+    hw_files = sorted(hawkeye_dir.glob("cricinfo_balls_*.parquet"))
+    if not hw_files:
+        raise FileNotFoundError(f"No cricinfo_balls_*.parquet found in {hawkeye_dir}")
+
+    espn_files = [
+        (fg, fmt, espn_dir / f"espn_balls_{fg}.parquet")
+        for fg, fmt in HAWKEYE_ESPN_BUCKETS
+        if (espn_dir / f"espn_balls_{fg}.parquet").exists()
+    ]
+    if not espn_files:
+        raise FileNotFoundError(f"No espn_balls_*.parquet found in {espn_dir}")
+
+    con = duckdb.connect()
+    hw_glob = (hawkeye_dir / "cricinfo_balls_*.parquet").as_posix()
+    con.execute(f"""
+        CREATE TEMP TABLE _hw AS
+        SELECT * EXCLUDE (rn) FROM (
+            SELECT
+                CAST(match_id AS VARCHAR) AS match_id,
+                CAST(innings_number AS INTEGER) AS innings,
+                CAST(over_number AS INTEGER) AS over_number,
+                CAST(ball_number AS INTEGER) AS ball,
+                TRY_CAST(wagon_zone AS INTEGER) AS wagon_zone,
+                UPPER(TRIM(CAST(pitch_line AS VARCHAR))) AS pitch_line,
+                UPPER(TRIM(CAST(pitch_length AS VARCHAR))) AS pitch_length,
+                UPPER(TRIM(CAST(shot_type AS VARCHAR))) AS shot_type,
+                TRY_CAST(shot_control AS INTEGER) AS shot_control,
+                ROW_NUMBER() OVER (
+                    PARTITION BY CAST(match_id AS VARCHAR), CAST(innings_number AS INTEGER),
+                                 CAST(over_number AS INTEGER), CAST(ball_number AS INTEGER)
+                    ORDER BY (CASE WHEN pitch_line IS NOT NULL AND pitch_length IS NOT NULL THEN 0 ELSE 1 END),
+                             (CASE WHEN wagon_x IS NOT NULL THEN 0 ELSE 1 END),
+                             CAST(id AS VARCHAR)
+                ) AS rn
+            FROM read_parquet('{hw_glob}', union_by_name=true)
+            WHERE (pitch_line IS NOT NULL AND pitch_length IS NOT NULL)
+               OR wagon_zone IS NOT NULL
+               OR shot_type IS NOT NULL
+        ) WHERE rn = 1
+    """)
+
+    sels = []
+    for fg, fmt, bp in espn_files:
+        cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{bp.as_posix()}')").fetchall()}
+        four_e = "COALESCE(b.is_four, FALSE)::BOOLEAN" if "is_four" in cols else "(COALESCE(b.batsman_runs, 0) = 4)"
+        six_e = "COALESCE(b.is_six, FALSE)::BOOLEAN" if "is_six" in cols else "(COALESCE(b.batsman_runs, 0) = 6)"
+        sels.append(f"""
+            SELECT
+                CAST(b.match_id AS VARCHAR) AS match_id,
+                CAST(b.innings_number AS INTEGER) AS innings,
+                CAST(b.over_number AS INTEGER) AS over_number,
+                CAST(b.ball_number AS INTEGER) AS ball,
+                CAST(b.batsman_player_id AS VARCHAR) AS batter_id,
+                CAST(b.bowler_player_id AS VARCHAR) AS bowler_id,
+                '{fmt}' AS fmt,
+                COALESCE(b.batsman_runs, 0)::INTEGER AS runs_batter,
+                COALESCE(b.total_runs, 0)::INTEGER AS runs_total,
+                COALESCE(b.wides, 0)::INTEGER AS wides,
+                {four_e} AS is_four,
+                {six_e} AS is_six,
+                COALESCE(b.is_wicket, FALSE)::BOOLEAN AS is_wicket,
+                LOWER(COALESCE(CAST(b.dismissal_type AS VARCHAR), '')) AS wicket_kind,
+                hw.wagon_zone,
+                hw.pitch_line,
+                hw.pitch_length,
+                hw.shot_type,
+                hw.shot_control
+            FROM read_parquet('{bp.as_posix()}') b
+            INNER JOIN _hw hw
+              ON hw.match_id = CAST(b.match_id AS VARCHAR)
+             AND hw.innings = CAST(b.innings_number AS INTEGER)
+             AND hw.over_number = CAST(b.over_number AS INTEGER)
+             AND hw.ball = CAST(b.ball_number AS INTEGER)
+        """)
+
+    con.execute("CREATE TEMP TABLE _joined AS " + "\nUNION ALL\n".join(sels))
+    con.execute("""
+        CREATE TEMP TABLE _hk_balls AS
+        SELECT * EXCLUDE (rn, match_id, innings, over_number, ball) FROM (
+            SELECT *,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY match_id, innings, over_number, ball
+                       ORDER BY CASE WHEN fmt = 'TEST' THEN 0 WHEN fmt = 'ODI' THEN 1 ELSE 2 END
+                   ) AS rn
+            FROM _joined
+        ) WHERE rn = 1
+    """)
+    return con
+
+
+def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.DataFrame:
+    """Aggregate batting & bowling Hawkeye spatial profiles and pitchmaps."""
+    # 1. Batting summary stats
+    bat_sum = con.execute("""
+        SELECT
+            batter_id AS player_id,
+            COUNT(*) FILTER (WHERE wides = 0)::INTEGER AS bat_balls,
+            COUNT(*) FILTER (WHERE wides = 0 AND pitch_line IN ('WIDE_OUTSIDE_OFFSTUMP','OUTSIDE_OFFSTUMP','ON_THE_STUMPS','DOWN_LEG','WIDE_DOWN_LEG')
+                               AND pitch_length IN ('SHORT','SHORT_OF_A_GOOD_LENGTH','GOOD_LENGTH','FULL','YORKER','FULL_TOSS'))::INTEGER AS bat_pitch_balls,
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_control IN (1, 2))::INTEGER AS bat_ctrl_n,
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_control = 1)::INTEGER AS bat_ctrl_ok,
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_type IS NOT NULL AND shot_type <> '')::INTEGER AS bat_shot_n,
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_type IS NOT NULL AND shot_type <> ''
+                               AND shot_type NOT IN ('DEFENDED','LEFT_ALONE','FORWARD_DEFENCE','BACKWARD_DEFENCE','NO_SHOT','PUSH','PADDED_AWAY'))::INTEGER AS bat_att_n
+        FROM _hk_balls
+        WHERE batter_id IS NOT NULL AND batter_id <> ''
+        GROUP BY 1
+    """).df()
+
+    # 2. Bowling summary stats
+    bowl_sum = con.execute("""
+        SELECT
+            bowler_id AS player_id,
+            COUNT(*)::INTEGER AS bowl_balls,
+            COUNT(*) FILTER (WHERE pitch_line IN ('WIDE_OUTSIDE_OFFSTUMP','OUTSIDE_OFFSTUMP','ON_THE_STUMPS','DOWN_LEG','WIDE_DOWN_LEG')
+                               AND pitch_length IN ('SHORT','SHORT_OF_A_GOOD_LENGTH','GOOD_LENGTH','FULL','YORKER','FULL_TOSS'))::INTEGER AS bowl_pitch_balls,
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_control IN (1, 2))::INTEGER AS bowl_ctrl_n,
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_control = 2)::INTEGER AS bowl_fs_n
+        FROM _hk_balls
+        WHERE bowler_id IS NOT NULL AND bowler_id <> ''
+        GROUP BY 1
+    """).df()
+
+    # 3. Wagon wheel (batting, 8 zones 1..8)
+    wagon_rows = con.execute("""
+        SELECT
+            batter_id AS player_id,
+            wagon_zone,
+            COUNT(*)::INTEGER AS b,
+            SUM(runs_batter)::INTEGER AS r,
+            COUNT(*) FILTER (WHERE is_four)::INTEGER AS f4,
+            COUNT(*) FILTER (WHERE is_six)::INTEGER AS s6
+        FROM _hk_balls
+        WHERE batter_id IS NOT NULL AND batter_id <> ''
+          AND wides = 0
+          AND wagon_zone BETWEEN 1 AND 8
+        GROUP BY 1, 2
+    """).fetchall()
+    wagon_map: dict[str, dict[str, list[int]]] = defaultdict(dict)
+    for pid, z, b, r, f4, s6 in wagon_rows:
+        wagon_map[pid][str(int(z))] = [int(b), int(r), int(f4), int(s6)]
+
+    # 4. Top 8 shot types per batter
+    shot_rows = con.execute("""
+        WITH agg AS (
+            SELECT
+                batter_id AS player_id,
+                shot_type,
+                COUNT(*)::INTEGER AS b,
+                SUM(runs_batter)::INTEGER AS r,
+                COUNT(*) FILTER (WHERE shot_control = 2)::INTEGER AS fs,
+                COUNT(*) FILTER (WHERE shot_control IN (1, 2))::INTEGER AS cn,
+                ROW_NUMBER() OVER (PARTITION BY batter_id ORDER BY COUNT(*) DESC, shot_type ASC) AS rk
+            FROM _hk_balls
+            WHERE batter_id IS NOT NULL AND batter_id <> ''
+              AND wides = 0
+              AND shot_type IS NOT NULL AND shot_type <> ''
+            GROUP BY 1, 2
+        )
+        SELECT player_id, shot_type, b, r, fs, cn
+        FROM agg
+        WHERE rk <= 8
+        ORDER BY player_id, rk
+    """).fetchall()
+    shot_map: dict[str, list[dict]] = defaultdict(list)
+    for pid, st, b, r, fs, cn in shot_rows:
+        shot_map[pid].append({"s": st, "b": int(b), "r": int(r), "fs": int(fs), "cn": int(cn)})
+
+    # 5. Bowling length x line pitchmap by format
+    bowl_pitch_rows = con.execute("""
+        SELECT
+            bowler_id AS player_id,
+            fmt,
+            pitch_length,
+            pitch_line,
+            COUNT(*)::INTEGER AS b,
+            SUM(runs_total)::INTEGER AS r,
+            COUNT(*) FILTER (WHERE is_wicket AND wicket_kind NOT IN ('run out','retired out','retired hurt','retired not out','obstructing the field','timed out','handled the ball'))::INTEGER AS w,
+            COUNT(*) FILTER (WHERE is_four)::INTEGER AS f4,
+            COUNT(*) FILTER (WHERE is_six)::INTEGER AS s6,
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_control = 2)::INTEGER AS fs,
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_control IN (1, 2))::INTEGER AS cn
+        FROM _hk_balls
+        WHERE bowler_id IS NOT NULL AND bowler_id <> ''
+          AND pitch_length IN ('SHORT','SHORT_OF_A_GOOD_LENGTH','GOOD_LENGTH','FULL','YORKER','FULL_TOSS')
+          AND pitch_line IN ('WIDE_OUTSIDE_OFFSTUMP','OUTSIDE_OFFSTUMP','ON_THE_STUMPS','DOWN_LEG','WIDE_DOWN_LEG')
+        GROUP BY 1, 2, 3, 4
+    """).fetchall()
+    bowl_fmt_map: dict[str, dict[str, dict[str, list[int]]]] = defaultdict(lambda: defaultdict(dict))
+    bowl_all_map: dict[str, dict[str, list[int]]] = defaultdict(dict)
+    bowl_legacy_map: dict[str, dict[str, list[int]]] = defaultdict(dict)
+    for pid, fmt, plen, plin, b, r, w, f4, s6, fs, cn in bowl_pitch_rows:
+        key = f"{plen}|{plin}"
+        tup = [int(b), int(r), int(w), int(f4), int(s6), int(fs), int(cn)]
+        if fmt in ("TEST", "ODI", "T20"):
+            bowl_fmt_map[pid][fmt][key] = tup
+        prev = bowl_all_map[pid].get(key)
+        if prev is None:
+            bowl_all_map[pid][key] = list(tup)
+        else:
+            for i in range(7):
+                prev[i] += tup[i]
+    for pid, cells in bowl_all_map.items():
+        bowl_fmt_map[pid]["ALL"] = cells
+        bowl_legacy_map[pid] = {k: [v[0], v[1], v[2]] for k, v in cells.items()}
+
+    # 6. Batting length x line pitchmap by format (legal non-wide balls faced)
+    bat_pitch_rows = con.execute("""
+        SELECT
+            batter_id AS player_id,
+            fmt,
+            pitch_length,
+            pitch_line,
+            COUNT(*)::INTEGER AS b,
+            SUM(runs_batter)::INTEGER AS r,
+            COUNT(*) FILTER (WHERE is_wicket AND wicket_kind NOT IN ('run out','retired out','retired hurt','retired not out','obstructing the field','timed out','handled the ball'))::INTEGER AS w,
+            COUNT(*) FILTER (WHERE is_four)::INTEGER AS f4,
+            COUNT(*) FILTER (WHERE is_six)::INTEGER AS s6,
+            COUNT(*) FILTER (WHERE shot_control = 2)::INTEGER AS fs,
+            COUNT(*) FILTER (WHERE shot_control IN (1, 2))::INTEGER AS cn
+        FROM _hk_balls
+        WHERE batter_id IS NOT NULL AND batter_id <> ''
+          AND wides = 0
+          AND pitch_length IN ('SHORT','SHORT_OF_A_GOOD_LENGTH','GOOD_LENGTH','FULL','YORKER','FULL_TOSS')
+          AND pitch_line IN ('WIDE_OUTSIDE_OFFSTUMP','OUTSIDE_OFFSTUMP','ON_THE_STUMPS','DOWN_LEG','WIDE_DOWN_LEG')
+        GROUP BY 1, 2, 3, 4
+    """).fetchall()
+    bat_fmt_map: dict[str, dict[str, dict[str, list[int]]]] = defaultdict(lambda: defaultdict(dict))
+    bat_all_map: dict[str, dict[str, list[int]]] = defaultdict(dict)
+    for pid, fmt, plen, plin, b, r, w, f4, s6, fs, cn in bat_pitch_rows:
+        key = f"{plen}|{plin}"
+        tup = [int(b), int(r), int(w), int(f4), int(s6), int(fs), int(cn)]
+        if fmt in ("TEST", "ODI", "T20"):
+            bat_fmt_map[pid][fmt][key] = tup
+        prev = bat_all_map[pid].get(key)
+        if prev is None:
+            bat_all_map[pid][key] = list(tup)
+        else:
+            for i in range(7):
+                prev[i] += tup[i]
+    for pid, cells in bat_all_map.items():
+        bat_fmt_map[pid]["ALL"] = cells
+
+    merged = pd.merge(bat_sum, bowl_sum, on="player_id", how="outer")
+    for col in ("bat_balls", "bat_pitch_balls", "bat_ctrl_n", "bat_ctrl_ok", "bat_shot_n", "bat_att_n",
+                "bowl_balls", "bowl_pitch_balls", "bowl_ctrl_n", "bowl_fs_n"):
+        merged[col] = merged[col].fillna(0).astype("int32")
+
+    merged = merged[(merged["bat_balls"] >= min_balls) | (merged["bowl_balls"] >= min_balls)].copy()
+    merged = merged.sort_values("player_id", kind="mergesort").reset_index(drop=True)
+
+    rows = []
+    for r in merged.itertuples(index=False):
+        pid = str(r.player_id)
+        bat_ctrl_pct = round(100.0 * r.bat_ctrl_ok / r.bat_ctrl_n, 1) if r.bat_ctrl_n >= 10 else None
+        bat_att_pct = round(100.0 * r.bat_att_n / r.bat_shot_n, 1) if r.bat_shot_n >= 10 else None
+        bowl_fs_pct = round(100.0 * r.bowl_fs_n / r.bowl_ctrl_n, 1) if r.bowl_ctrl_n >= 10 else None
+        rows.append({
+            "player_id": pid,
+            "bat_balls": int(r.bat_balls),
+            "bat_pitch_balls": int(r.bat_pitch_balls),
+            "bat_ctrl_pct": bat_ctrl_pct,
+            "bat_att_pct": bat_att_pct,
+            "wagon_json": json.dumps(wagon_map.get(pid, {}), separators=(",", ":")),
+            "shots_json": json.dumps(shot_map.get(pid, []), separators=(",", ":")),
+            "bowl_balls": int(r.bowl_balls),
+            "bowl_pitch_balls": int(r.bowl_pitch_balls),
+            "bowl_fs_pct": bowl_fs_pct,
+            "pitch_json": json.dumps(bowl_legacy_map.get(pid, {}), separators=(",", ":")),
+            "bowl_pitch_fmt_json": json.dumps(dict(bowl_fmt_map.get(pid, {})), separators=(",", ":")),
+            "bat_pitch_fmt_json": json.dumps(dict(bat_fmt_map.get(pid, {})), separators=(",", ":")),
+        })
+
+    return pd.DataFrame(rows)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Build per-player Hawkeye pitchmaps & visual profiles (player-hawkeye.parquet)")
+    ap.add_argument("--unified-db", default="bouncer.duckdb", help="Path to DuckDB containing cricinfo_unified.deliveries (pass '' to use --hawkeye-dir)")
+    ap.add_argument("--hawkeye-dir", default="", help="Fallback directory containing cricinfo_balls_*.parquet")
+    ap.add_argument("--espn-dir", default="espn_playbyplay/combined", help="Directory containing espn_balls_*.parquet for ESPN player ID join")
+    ap.add_argument("--out", default="blog/player-hawkeye.parquet", help="Output SNAPPY parquet path")
+    ap.add_argument("--min-balls", type=int, default=15, help="Minimum Hawkeye batting or bowling balls to include player")
+    args = ap.parse_args()
+
+    t0 = time.time()
+    udb = Path(args.unified_db) if (args.unified_db and str(args.unified_db).strip()) else None
+    if udb is not None and udb.exists():
+        con = _load_from_duckdb(udb)
+    else:
+        hw_dir = Path(args.hawkeye_dir)
+        espn_dir = Path(args.espn_dir)
+        con = _load_from_parquets(hw_dir, espn_dir)
+
+    try:
+        n_balls = con.execute("SELECT COUNT(*) FROM _hk_balls").fetchone()[0]
+        n_pitch = con.execute("SELECT COUNT(*) FROM _hk_balls WHERE pitch_line IS NOT NULL AND pitch_length IS NOT NULL").fetchone()[0]
+        df = build_profiles(con, min_balls=args.min_balls)
+    finally:
+        con.close()
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    table = pa.Table.from_pandas(df, preserve_index=False)
+    # 128-row groups so hyparquet range-requests only ~25-40 KB per player lookup
+    pq.write_table(table, out_path, compression="snappy", row_group_size=128)
+    size_kb = out_path.stat().st_size / 1024.0
+    print(
+        f"Wrote {out_path} ({len(df):,} players from {n_balls:,} Hawkeye balls / {n_pitch:,} pitchmap balls | "
+        f"{size_kb:.1f} KB SNAPPY, row_group_size=128) in {time.time() - t0:.1f}s"
+    )
+
+
+if __name__ == "__main__":
+    main()

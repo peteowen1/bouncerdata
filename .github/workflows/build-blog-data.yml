@@ -151,6 +151,11 @@ jobs:
           else
             echo "::warning::hawkeye-skill.parquet not available yet"
           fi
+          if gh release download espn-playbyplay -p "player-hawkeye.parquet" -D blog/; then
+            echo "Downloaded player-hawkeye.parquet"
+          else
+            echo "::warning::player-hawkeye.parquet not available yet"
+          fi
 
       - name: Aggregate
         run: Rscript scripts/build_blog_data.R
