@@ -221,6 +221,8 @@ def _load_hawkeye_from_parquets(
                 cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{bp.as_posix()}')").fetchall()}
                 bat_nm_e = "CAST(b.batsman_name AS VARCHAR)" if "batsman_name" in cols else "CAST(NULL AS VARCHAR)"
                 bwl_nm_e = "CAST(b.bowler_name AS VARCHAR)" if "bowler_name" in cols else "CAST(NULL AS VARCHAR)"
+                bat_tm_e = "COALESCE(CAST(b.batting_team AS VARCHAR), '')" if "batting_team" in cols else "''"
+                bwl_tm_e = "COALESCE(CAST(b.bowling_team AS VARCHAR), '')" if "bowling_team" in cols else "''"
                 play_e = "LOWER(COALESCE(CAST(b.play_type AS VARCHAR), '')) LIKE '%free%hit%'" if "play_type" in cols else "FALSE"
                 bdt_e = "TRY_CAST(SUBSTR(CAST(b.ball_date AS VARCHAR), 1, 10) AS DATE)" if "ball_date" in cols else "CAST(NULL AS DATE)"
                 sels.append(f"""
@@ -239,6 +241,8 @@ def _load_hawkeye_from_parquets(
                         CAST(b.bowler_player_id AS VARCHAR) AS bowler_id,
                         {bat_nm_e} AS raw_batter_name,
                         {bwl_nm_e} AS raw_bowler_name,
+                        {bat_tm_e} AS batting_team,
+                        {bwl_tm_e} AS bowling_team,
                         COALESCE(b.batsman_runs, 0) AS runs_batter,
                         COALESCE(b.total_runs, 0) AS runs_total,
                         COALESCE(b.wides, 0) AS wides,
@@ -286,6 +290,8 @@ def _load_hawkeye_from_parquets(
                     d.ball,
                     d.batter_id,
                     d.bowler_id,
+                    d.batting_team,
+                    d.bowling_team,
                     d.runs_batter,
                     d.runs_total,
                     d.wides,
@@ -352,6 +358,8 @@ def _load_hawkeye_from_parquets(
                         CAST(ball_number AS INTEGER) AS ball,
                         CAST(batsman_player_id AS VARCHAR) AS batter_id,
                         CAST(bowler_player_id AS VARCHAR) AS bowler_id,
+                        '' AS batting_team,
+                        '' AS bowling_team,
                         COALESCE(batsman_runs, 0) AS runs_batter,
                         COALESCE(total_runs, 0) AS runs_total,
                         COALESCE(wides, 0) AS wides,
@@ -394,6 +402,8 @@ def _load_hawkeye_from_parquets(
                     d.ball,
                     d.batter_id,
                     d.bowler_id,
+                    d.batting_team,
+                    d.bowling_team,
                     d.runs_batter,
                     d.runs_total,
                     d.wides,
@@ -452,6 +462,8 @@ def load_hawkeye_deliveries(
                     d.ball,
                     CAST(d.batter_id AS VARCHAR) AS batter_id,
                     CAST(d.bowler_id AS VARCHAR) AS bowler_id,
+                    COALESCE(CAST(d.batting_team AS VARCHAR), '') AS batting_team,
+                    COALESCE(CAST(d.bowling_team AS VARCHAR), '') AS bowling_team,
                     COALESCE(d.runs_batter, 0) AS runs_batter,
                     COALESCE(d.runs_total, 0) AS runs_total,
                     COALESCE(d.wides, 0) AS wides,
@@ -935,18 +947,36 @@ def build_hawkeye_skill_table(df: pd.DataFrame, min_balls: int = 60) -> pd.DataF
 
 
 def build_match_xw_table(oof_df: pd.DataFrame) -> pd.DataFrame:
-    """Build per-match, per-innings, per-player Deserved Figures (xR & xW) table for Match Centre.
+    """Build per-match, per-innings, per-player Deserved Figures (xR & xW) table for Match Centre & Spells Board.
 
-    Sorted by match_id (row_group_size=256) so Match Centre downloads ~15 KB via hyparquet range request.
+    Sorted by match_id (row_group_size=256) so Match Centre downloads ~18 KB via hyparquet range request.
     """
     d = oof_df.copy()
     m_fs = d["is_false_shot"].notna() & d["xFS_phys"].notna()
     d["fs_raw"] = np.where(m_fs, d["is_false_shot"].fillna(0.0), 0.0)
     d["fs_exp"] = np.where(m_fs, d["xFS_phys"].fillna(0.0), 0.0)
+    d["fmt_upper"] = np.where(d["fmt_str"] == "Test", "TEST", d["fmt_str"]).astype(str)
+    if "batting_team" not in d.columns:
+        d["batting_team"] = ""
+    if "bowling_team" not in d.columns:
+        d["bowling_team"] = ""
+    d["bat_team_clean"] = d["batting_team"].fillna("").astype(str).where(
+        d["batting_team"].fillna("").astype(str).str.strip() != "",
+        d["batter_country"].fillna("").astype(str),
+    )
+    d["bwl_team_clean"] = d["bowling_team"].fillna("").astype(str).where(
+        d["bowling_team"].fillna("").astype(str).str.strip() != "",
+        d["bowler_country"].fillna("").astype(str),
+    )
 
     # Batting rows (legal non-wide deliveries faced)
     db = d[~d["is_wide"]].copy()
     bat = db.groupby(["match_id", "innings", "batter_id"], as_index=False).agg(
+        match_date=("match_date_str", "first"),
+        format=("fmt_upper", "first"),
+        gender=("gender", "first"),
+        team=("bat_team_clean", "first"),
+        opponent=("bwl_team_clean", "first"),
         player_name=("batter_name", "last"),
         balls=("delivery_id", "size"),
         runs=("runs_batter_c", "sum"),
@@ -961,6 +991,11 @@ def build_match_xw_table(oof_df: pd.DataFrame) -> pd.DataFrame:
 
     # Bowling rows (all deliveries bowled)
     bwl = d.groupby(["match_id", "innings", "bowler_id"], as_index=False).agg(
+        match_date=("match_date_str", "first"),
+        format=("fmt_upper", "first"),
+        gender=("gender", "first"),
+        team=("bwl_team_clean", "first"),
+        opponent=("bat_team_clean", "first"),
         player_name=("bowler_name", "last"),
         balls=("delivery_id", "size"),
         runs=("runs_total_c", "sum"),
@@ -976,6 +1011,11 @@ def build_match_xw_table(oof_df: pd.DataFrame) -> pd.DataFrame:
     out = pd.concat([bat, bwl], ignore_index=True)
     out = pd.DataFrame({
         "match_id": out["match_id"].astype(str),
+        "match_date": out["match_date"].fillna("").astype(str),
+        "format": out["format"].fillna("T20").astype(str),
+        "gender": out["gender"].fillna("male").astype(str),
+        "team": out["team"].fillna("").astype(str),
+        "opponent": out["opponent"].fillna("").astype(str),
         "innings": out["innings"].astype("int16"),
         "role": out["role"].astype(str),
         "player_id": out["player_id"].astype(str),
