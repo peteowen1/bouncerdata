@@ -908,6 +908,10 @@ def aggregate_role_ratings(
             "exp_rpb": (agg["exp_r_sum"] / agg["balls"].clip(lower=1)).round(3).astype("float64"),
             "raw_wkt_pct": (100.0 * agg["raw_wkt_sum"] / agg["balls"].clip(lower=1)).round(2).astype("float64"),
             "exp_wkt_pct": (100.0 * agg["exp_wkt_sum"] / agg["balls"].clip(lower=1)).round(2).astype("float64"),
+            "runs": agg["raw_r_sum"].round(0).astype("int32"),
+            "x_runs": agg["exp_r_sum"].round(1).astype("float64"),
+            "wkts": agg["raw_wkt_sum"].round(0).astype("int32"),
+            "x_wkts": agg["exp_wkt_sum"].round(1).astype("float64"),
         })
         boards.append(out)
 
@@ -961,6 +965,7 @@ def main() -> None:
     ap.add_argument("--hawkeye-dir", default="", help="Fallback directory containing cricinfo_balls_*.parquet when --unified-db is empty or absent")
     ap.add_argument("--espn-dir", default="espn_playbyplay/combined", help="Optional directory containing espn_balls_*.parquet, espn_matches.parquet, and espn_players.parquet for --hawkeye-dir enrichment")
     ap.add_argument("--out-skill", default="blog/hawkeye-skill.parquet", help="Output SNAPPY parquet path")
+    ap.add_argument("--out-oof", default="", help="Optional per-delivery OOF physics predictions parquet (delivery_id, xRuns_phys, xRuns_bat_phys, xWkt_phys, xFS_phys)")
     ap.add_argument("--max-date", default="2026-12-31", help="Inclusive upper match_date bound (frozen holdout guardrail)")
     ap.add_argument("--min-balls", type=int, default=60, help="Minimum Hawkeye balls to include in export")
     ap.add_argument("--verify", action="store_true", help="Run split-half validation and print Top-10 verification boards")
@@ -985,6 +990,19 @@ def main() -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.Table.from_pandas(final, preserve_index=False), out_path, compression="snappy")
     print(f"\nWrote {out_path} ({len(final):,} rows, {out_path.stat().st_size / 1024:.1f} KB, SNAPPY) in {time.time()-t0:.1f}s")
+
+    if args.out_oof and str(args.out_oof).strip():
+        oof_path = Path(args.out_oof)
+        oof_path.parent.mkdir(parents=True, exist_ok=True)
+        oof_export = pd.DataFrame({
+            "delivery_id": oof_df["delivery_id"].astype(str),
+            "xRuns_phys": oof_df["xRuns_phys"].astype("float32"),
+            "xRuns_bat_phys": oof_df["xRuns_bat_phys"].astype("float32"),
+            "xWkt_phys": oof_df["xWkt_phys"].astype("float32"),
+            "xFS_phys": oof_df["xFS_phys"].astype("float32"),
+        })
+        pq.write_table(pa.Table.from_pandas(oof_export, preserve_index=False), oof_path, compression="snappy")
+        print(f"Wrote OOF physics predictions {oof_path} ({len(oof_export):,} balls, {oof_path.stat().st_size / 1024:.1f} KB, SNAPPY)")
 
     if args.verify:
         print_verification_boards(final, top_n=10)
