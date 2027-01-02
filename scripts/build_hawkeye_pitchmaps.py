@@ -164,8 +164,10 @@ def _load_from_duckdb(db_path: Path) -> duckdb.DuckDBPyConnection:
             UPPER(TRIM(CAST(d.shot_type AS VARCHAR))) AS shot_type,
             TRY_CAST(d.shot_control AS INTEGER) AS shot_control,
             pt.bat_hand AS batter_hand,
-            pb.bowl_cat AS bowler_cat
+            pb.bowl_cat AS bowler_cat,
+            r.raa::DOUBLE AS raa
         FROM src.cricinfo_unified.deliveries d
+        LEFT JOIN src.main.cricsheet_ball_raa r ON r.delivery_id = d.delivery_id
         LEFT JOIN _pstyle pt ON pt.player_id = CAST(d.batter_id AS VARCHAR)
         LEFT JOIN _pstyle pb ON pb.player_id = CAST(d.bowler_id AS VARCHAR)
         WHERE (d.pitch_line IS NOT NULL AND d.pitch_length IS NOT NULL)
@@ -295,7 +297,8 @@ def _load_from_parquets(hawkeye_dir: Path, espn_dir: Path) -> duckdb.DuckDBPyCon
         CREATE TEMP TABLE _hk_balls AS
         SELECT d.* EXCLUDE (rn, match_id, innings, over_number, ball),
                pt.bat_hand AS batter_hand,
-               pb.bowl_cat AS bowler_cat
+               pb.bowl_cat AS bowler_cat,
+               CAST(NULL AS DOUBLE) AS raa
         FROM (
             SELECT *,
                    ROW_NUMBER() OVER (
@@ -313,7 +316,7 @@ def _load_from_parquets(hawkeye_dir: Path, espn_dir: Path) -> duckdb.DuckDBPyCon
 
 def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.DataFrame:
     """Aggregate batting & bowling Hawkeye spatial profiles and pitchmaps."""
-    # 1. Batting summary stats
+    # 1. Batting summary stats (incl. career RAA/100b baseline)
     bat_sum = con.execute("""
         SELECT
             batter_id AS player_id,
@@ -324,13 +327,15 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
             COUNT(*) FILTER (WHERE wides = 0 AND shot_control = 1)::INTEGER AS bat_ctrl_ok,
             COUNT(*) FILTER (WHERE wides = 0 AND shot_type IS NOT NULL AND shot_type <> '')::INTEGER AS bat_shot_n,
             COUNT(*) FILTER (WHERE wides = 0 AND shot_type IS NOT NULL AND shot_type <> ''
-                               AND shot_type NOT IN ('DEFENDED','LEFT_ALONE','FORWARD_DEFENCE','BACKWARD_DEFENCE','NO_SHOT','PUSH','PADDED_AWAY'))::INTEGER AS bat_att_n
+                               AND shot_type NOT IN ('DEFENDED','LEFT_ALONE','FORWARD_DEFENCE','BACKWARD_DEFENCE','NO_SHOT','PUSH','PADDED_AWAY'))::INTEGER AS bat_att_n,
+            COUNT(*) FILTER (WHERE wides = 0 AND raa IS NOT NULL)::INTEGER AS bat_raa_n,
+            SUM(raa) FILTER (WHERE wides = 0 AND raa IS NOT NULL)::DOUBLE AS bat_raa_sum
         FROM _hk_balls
         WHERE batter_id IS NOT NULL AND batter_id <> ''
         GROUP BY 1
     """).df()
 
-    # 2. Bowling summary stats
+    # 2. Bowling summary stats (incl. career RAA/100b baseline; bowler RAA = -raa)
     bowl_sum = con.execute("""
         SELECT
             bowler_id AS player_id,
@@ -338,7 +343,9 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
             COUNT(*) FILTER (WHERE pitch_line IN ('WIDE_OUTSIDE_OFFSTUMP','OUTSIDE_OFFSTUMP','ON_THE_STUMPS','DOWN_LEG','WIDE_DOWN_LEG')
                                AND pitch_length IN ('SHORT','SHORT_OF_A_GOOD_LENGTH','GOOD_LENGTH','FULL','YORKER','FULL_TOSS'))::INTEGER AS bowl_pitch_balls,
             COUNT(*) FILTER (WHERE wides = 0 AND shot_control IN (1, 2))::INTEGER AS bowl_ctrl_n,
-            COUNT(*) FILTER (WHERE wides = 0 AND shot_control = 2)::INTEGER AS bowl_fs_n
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_control = 2)::INTEGER AS bowl_fs_n,
+            COUNT(*) FILTER (WHERE raa IS NOT NULL)::INTEGER AS bowl_raa_n,
+            SUM(-raa) FILTER (WHERE raa IS NOT NULL)::DOUBLE AS bowl_raa_sum
         FROM _hk_balls
         WHERE bowler_id IS NOT NULL AND bowler_id <> ''
         GROUP BY 1
@@ -363,7 +370,7 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
     for pid, z, b, r, f4, s6 in wagon_rows:
         wagon_map[pid][str(int(z))] = [int(b), int(r), int(f4), int(s6)]
 
-    # 4. Top 8 shot types per batter
+    # 4. Top 10 shot types per batter (with wickets, false shots, and RAA/100b)
     shot_rows = con.execute("""
         WITH agg AS (
             SELECT
@@ -371,8 +378,11 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
                 shot_type,
                 COUNT(*)::INTEGER AS b,
                 SUM(runs_batter)::INTEGER AS r,
+                COUNT(*) FILTER (WHERE is_wicket AND wicket_kind NOT IN ('run out','retired out','retired hurt','retired not out','obstructing the field','timed out','handled the ball'))::INTEGER AS w,
                 COUNT(*) FILTER (WHERE shot_control = 2)::INTEGER AS fs,
                 COUNT(*) FILTER (WHERE shot_control IN (1, 2))::INTEGER AS cn,
+                COUNT(*) FILTER (WHERE raa IS NOT NULL)::INTEGER AS rn,
+                SUM(raa) FILTER (WHERE raa IS NOT NULL)::DOUBLE AS rsum,
                 ROW_NUMBER() OVER (PARTITION BY batter_id ORDER BY COUNT(*) DESC, shot_type ASC) AS rk
             FROM _hk_balls
             WHERE batter_id IS NOT NULL AND batter_id <> ''
@@ -380,16 +390,56 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
               AND shot_type IS NOT NULL AND shot_type <> ''
             GROUP BY 1, 2
         )
-        SELECT player_id, shot_type, b, r, fs, cn
+        SELECT player_id, shot_type, b, r, w, fs, cn, rn, rsum
         FROM agg
-        WHERE rk <= 8
+        WHERE rk <= 10
         ORDER BY player_id, rk
     """).fetchall()
     shot_map: dict[str, list[dict]] = defaultdict(list)
-    for pid, st, b, r, fs, cn in shot_rows:
-        shot_map[pid].append({"s": st, "b": int(b), "r": int(r), "fs": int(fs), "cn": int(cn)})
+    for pid, st, b, r, w, fs, cn, rn, rsum in shot_rows:
+        raa100 = round(100.0 * rsum / rn, 1) if (rn and rn > 0 and rsum is not None) else None
+        shot_map[pid].append({
+            "s": st, "b": int(b), "r": int(r), "w": int(w),
+            "fs": int(fs), "cn": int(cn), "raa": raa100,
+        })
 
-    # 5. Bowling length x line pitchmap by format
+    # 4b. Conditional Shot Type x Ball Zone (top 6 shots per length|line zone, >= 5 balls in zone)
+    zshot_rows = con.execute("""
+        WITH agg AS (
+            SELECT
+                batter_id AS player_id,
+                pitch_length || '|' || pitch_line AS zone_key,
+                shot_type,
+                COUNT(*)::INTEGER AS b,
+                SUM(runs_batter)::INTEGER AS r,
+                COUNT(*) FILTER (WHERE is_wicket AND wicket_kind NOT IN ('run out','retired out','retired hurt','retired not out','obstructing the field','timed out','handled the ball'))::INTEGER AS w,
+                COUNT(*) FILTER (WHERE shot_control = 2)::INTEGER AS fs,
+                COUNT(*) FILTER (WHERE shot_control IN (1, 2))::INTEGER AS cn,
+                COUNT(*) FILTER (WHERE raa IS NOT NULL)::INTEGER AS rn,
+                SUM(raa) FILTER (WHERE raa IS NOT NULL)::DOUBLE AS rsum,
+                ROW_NUMBER() OVER (PARTITION BY batter_id, pitch_length, pitch_line ORDER BY COUNT(*) DESC, shot_type ASC) AS rk
+            FROM _hk_balls
+            WHERE batter_id IS NOT NULL AND batter_id <> ''
+              AND wides = 0
+              AND shot_type IS NOT NULL AND shot_type <> ''
+              AND pitch_length IN ('SHORT','SHORT_OF_A_GOOD_LENGTH','GOOD_LENGTH','FULL','YORKER','FULL_TOSS')
+              AND pitch_line IN ('WIDE_OUTSIDE_OFFSTUMP','OUTSIDE_OFFSTUMP','ON_THE_STUMPS','DOWN_LEG','WIDE_DOWN_LEG')
+            GROUP BY 1, 2, 3, pitch_length, pitch_line
+        )
+        SELECT player_id, zone_key, shot_type, b, r, w, fs, cn, rn, rsum
+        FROM agg
+        WHERE rk <= 6
+        ORDER BY player_id, zone_key, rk
+    """).fetchall()
+    zshot_map: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
+    for pid, zk, st, b, r, w, fs, cn, rn, rsum in zshot_rows:
+        raa100 = round(100.0 * rsum / rn, 1) if (rn and rn > 0 and rsum is not None) else None
+        zshot_map[pid][zk].append({
+            "s": st, "b": int(b), "r": int(r), "w": int(w),
+            "fs": int(fs), "cn": int(cn), "raa": raa100,
+        })
+
+    # 5. Bowling length x line pitchmap by format (9-val tuple: [b, r, w, f4, s6, fs, cn, raa_sum_x100, raa_n])
     bowl_pitch_rows = con.execute("""
         SELECT
             bowler_id AS player_id,
@@ -402,7 +452,9 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
             COUNT(*) FILTER (WHERE is_four)::INTEGER AS f4,
             COUNT(*) FILTER (WHERE is_six)::INTEGER AS s6,
             COUNT(*) FILTER (WHERE wides = 0 AND shot_control = 2)::INTEGER AS fs,
-            COUNT(*) FILTER (WHERE wides = 0 AND shot_control IN (1, 2))::INTEGER AS cn
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_control IN (1, 2))::INTEGER AS cn,
+            COALESCE(ROUND(100.0 * SUM(-raa) FILTER (WHERE raa IS NOT NULL))::INTEGER, 0) AS raa_x100,
+            COUNT(*) FILTER (WHERE raa IS NOT NULL)::INTEGER AS raa_n
         FROM _hk_balls
         WHERE bowler_id IS NOT NULL AND bowler_id <> ''
           AND pitch_length IN ('SHORT','SHORT_OF_A_GOOD_LENGTH','GOOD_LENGTH','FULL','YORKER','FULL_TOSS')
@@ -412,22 +464,22 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
     bowl_fmt_map: dict[str, dict[str, dict[str, list[int]]]] = defaultdict(lambda: defaultdict(dict))
     bowl_all_map: dict[str, dict[str, list[int]]] = defaultdict(dict)
     bowl_legacy_map: dict[str, dict[str, list[int]]] = defaultdict(dict)
-    for pid, fmt, plen, plin, b, r, w, f4, s6, fs, cn in bowl_pitch_rows:
+    for pid, fmt, plen, plin, b, r, w, f4, s6, fs, cn, rx, rn in bowl_pitch_rows:
         key = f"{plen}|{plin}"
-        tup = [int(b), int(r), int(w), int(f4), int(s6), int(fs), int(cn)]
+        tup = [int(b), int(r), int(w), int(f4), int(s6), int(fs), int(cn), int(rx), int(rn)]
         if fmt in ("TEST", "ODI", "T20"):
             bowl_fmt_map[pid][fmt][key] = tup
         prev = bowl_all_map[pid].get(key)
         if prev is None:
             bowl_all_map[pid][key] = list(tup)
         else:
-            for i in range(7):
+            for i in range(9):
                 prev[i] += tup[i]
     for pid, cells in bowl_all_map.items():
         bowl_fmt_map[pid]["ALL"] = cells
         bowl_legacy_map[pid] = {k: [v[0], v[1], v[2]] for k, v in cells.items()}
 
-    # 6. Batting length x line pitchmap by format (legal non-wide balls faced)
+    # 6. Batting length x line pitchmap by format (legal non-wide balls faced, 9-val tuple)
     bat_pitch_rows = con.execute("""
         SELECT
             batter_id AS player_id,
@@ -440,7 +492,9 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
             COUNT(*) FILTER (WHERE is_four)::INTEGER AS f4,
             COUNT(*) FILTER (WHERE is_six)::INTEGER AS s6,
             COUNT(*) FILTER (WHERE shot_control = 2)::INTEGER AS fs,
-            COUNT(*) FILTER (WHERE shot_control IN (1, 2))::INTEGER AS cn
+            COUNT(*) FILTER (WHERE shot_control IN (1, 2))::INTEGER AS cn,
+            COALESCE(ROUND(100.0 * SUM(raa) FILTER (WHERE raa IS NOT NULL))::INTEGER, 0) AS raa_x100,
+            COUNT(*) FILTER (WHERE raa IS NOT NULL)::INTEGER AS raa_n
         FROM _hk_balls
         WHERE batter_id IS NOT NULL AND batter_id <> ''
           AND wides = 0
@@ -450,16 +504,16 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
     """).fetchall()
     bat_fmt_map: dict[str, dict[str, dict[str, list[int]]]] = defaultdict(lambda: defaultdict(dict))
     bat_all_map: dict[str, dict[str, list[int]]] = defaultdict(dict)
-    for pid, fmt, plen, plin, b, r, w, f4, s6, fs, cn in bat_pitch_rows:
+    for pid, fmt, plen, plin, b, r, w, f4, s6, fs, cn, rx, rn in bat_pitch_rows:
         key = f"{plen}|{plin}"
-        tup = [int(b), int(r), int(w), int(f4), int(s6), int(fs), int(cn)]
+        tup = [int(b), int(r), int(w), int(f4), int(s6), int(fs), int(cn), int(rx), int(rn)]
         if fmt in ("TEST", "ODI", "T20"):
             bat_fmt_map[pid][fmt][key] = tup
         prev = bat_all_map[pid].get(key)
         if prev is None:
             bat_all_map[pid][key] = list(tup)
         else:
-            for i in range(7):
+            for i in range(9):
                 prev[i] += tup[i]
     for pid, cells in bat_all_map.items():
         bat_fmt_map[pid]["ALL"] = cells
@@ -478,7 +532,9 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
             COUNT(*) FILTER (WHERE is_four)::INTEGER AS f4,
             COUNT(*) FILTER (WHERE is_six)::INTEGER AS s6,
             COUNT(*) FILTER (WHERE wides = 0 AND shot_control = 2)::INTEGER AS fs,
-            COUNT(*) FILTER (WHERE wides = 0 AND shot_control IN (1, 2))::INTEGER AS cn
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_control IN (1, 2))::INTEGER AS cn,
+            COALESCE(ROUND(100.0 * SUM(-raa) FILTER (WHERE raa IS NOT NULL))::INTEGER, 0) AS raa_x100,
+            COUNT(*) FILTER (WHERE raa IS NOT NULL)::INTEGER AS raa_n
         FROM _hk_balls
         WHERE bowler_id IS NOT NULL AND bowler_id <> ''
           AND batter_hand IN ('RHB', 'LHB')
@@ -487,9 +543,9 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
         GROUP BY 1, 2, 3, 4, 5
     """).fetchall()
     bowl_mu_map: dict[str, dict[str, dict[str, list[int]]]] = defaultdict(lambda: defaultdict(dict))
-    for pid, fmt, mu, plen, plin, b, r, w, f4, s6, fs, cn in bowl_mu_rows:
+    for pid, fmt, mu, plen, plin, b, r, w, f4, s6, fs, cn, rx, rn in bowl_mu_rows:
         key = f"{plen}|{plin}"
-        tup = [int(b), int(r), int(w), int(f4), int(s6), int(fs), int(cn)]
+        tup = [int(b), int(r), int(w), int(f4), int(s6), int(fs), int(cn), int(rx), int(rn)]
         if fmt in ("TEST", "ODI", "T20"):
             bowl_mu_map[pid][f"{fmt}|{mu}"][key] = tup
         all_k = f"ALL|{mu}"
@@ -497,7 +553,7 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
         if prev is None:
             bowl_mu_map[pid][all_k][key] = list(tup)
         else:
-            for i in range(7):
+            for i in range(9):
                 prev[i] += tup[i]
 
     # 8. Batting pitchmap by format x opponent bowler type (PACE / SPIN)
@@ -514,7 +570,9 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
             COUNT(*) FILTER (WHERE is_four)::INTEGER AS f4,
             COUNT(*) FILTER (WHERE is_six)::INTEGER AS s6,
             COUNT(*) FILTER (WHERE shot_control = 2)::INTEGER AS fs,
-            COUNT(*) FILTER (WHERE shot_control IN (1, 2))::INTEGER AS cn
+            COUNT(*) FILTER (WHERE shot_control IN (1, 2))::INTEGER AS cn,
+            COALESCE(ROUND(100.0 * SUM(raa) FILTER (WHERE raa IS NOT NULL))::INTEGER, 0) AS raa_x100,
+            COUNT(*) FILTER (WHERE raa IS NOT NULL)::INTEGER AS raa_n
         FROM _hk_balls
         WHERE batter_id IS NOT NULL AND batter_id <> ''
           AND wides = 0
@@ -524,9 +582,9 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
         GROUP BY 1, 2, 3, 4, 5
     """).fetchall()
     bat_mu_map: dict[str, dict[str, dict[str, list[int]]]] = defaultdict(lambda: defaultdict(dict))
-    for pid, fmt, mu, plen, plin, b, r, w, f4, s6, fs, cn in bat_mu_rows:
+    for pid, fmt, mu, plen, plin, b, r, w, f4, s6, fs, cn, rx, rn in bat_mu_rows:
         key = f"{plen}|{plin}"
-        tup = [int(b), int(r), int(w), int(f4), int(s6), int(fs), int(cn)]
+        tup = [int(b), int(r), int(w), int(f4), int(s6), int(fs), int(cn), int(rx), int(rn)]
         if fmt in ("TEST", "ODI", "T20"):
             bat_mu_map[pid][f"{fmt}|{mu}"][key] = tup
         all_k = f"ALL|{mu}"
@@ -534,13 +592,15 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
         if prev is None:
             bat_mu_map[pid][all_k][key] = list(tup)
         else:
-            for i in range(7):
+            for i in range(9):
                 prev[i] += tup[i]
 
     merged = pd.merge(bat_sum, bowl_sum, on="player_id", how="outer")
-    for col in ("bat_balls", "bat_pitch_balls", "bat_ctrl_n", "bat_ctrl_ok", "bat_shot_n", "bat_att_n",
-                "bowl_balls", "bowl_pitch_balls", "bowl_ctrl_n", "bowl_fs_n"):
+    for col in ("bat_balls", "bat_pitch_balls", "bat_ctrl_n", "bat_ctrl_ok", "bat_shot_n", "bat_att_n", "bat_raa_n",
+                "bowl_balls", "bowl_pitch_balls", "bowl_ctrl_n", "bowl_fs_n", "bowl_raa_n"):
         merged[col] = merged[col].fillna(0).astype("int32")
+    for col in ("bat_raa_sum", "bowl_raa_sum"):
+        merged[col] = merged[col].fillna(0.0).astype("float64")
 
     merged = merged[(merged["bat_balls"] >= min_balls) | (merged["bowl_balls"] >= min_balls)].copy()
     merged = merged.sort_values("player_id", kind="mergesort").reset_index(drop=True)
@@ -551,17 +611,22 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
         bat_ctrl_pct = round(100.0 * r.bat_ctrl_ok / r.bat_ctrl_n, 1) if r.bat_ctrl_n >= 10 else None
         bat_att_pct = round(100.0 * r.bat_att_n / r.bat_shot_n, 1) if r.bat_shot_n >= 10 else None
         bowl_fs_pct = round(100.0 * r.bowl_fs_n / r.bowl_ctrl_n, 1) if r.bowl_ctrl_n >= 10 else None
+        bat_raa_per_100 = round(100.0 * r.bat_raa_sum / r.bat_raa_n, 1) if r.bat_raa_n >= 10 else None
+        bowl_raa_per_100 = round(100.0 * r.bowl_raa_sum / r.bowl_raa_n, 1) if r.bowl_raa_n >= 10 else None
         rows.append({
             "player_id": pid,
             "bat_balls": int(r.bat_balls),
             "bat_pitch_balls": int(r.bat_pitch_balls),
             "bat_ctrl_pct": bat_ctrl_pct,
             "bat_att_pct": bat_att_pct,
+            "bat_raa_per_100": bat_raa_per_100,
             "wagon_json": json.dumps(wagon_map.get(pid, {}), separators=(",", ":")),
             "shots_json": json.dumps(shot_map.get(pid, []), separators=(",", ":")),
+            "bat_zone_shots_json": json.dumps(dict(zshot_map.get(pid, {})), separators=(",", ":")),
             "bowl_balls": int(r.bowl_balls),
             "bowl_pitch_balls": int(r.bowl_pitch_balls),
             "bowl_fs_pct": bowl_fs_pct,
+            "bowl_raa_per_100": bowl_raa_per_100,
             "pitch_json": json.dumps(bowl_legacy_map.get(pid, {}), separators=(",", ":")),
             "bowl_pitch_fmt_json": json.dumps(dict(bowl_fmt_map.get(pid, {})), separators=(",", ":")),
             "bat_pitch_fmt_json": json.dumps(dict(bat_fmt_map.get(pid, {})), separators=(",", ":")),
