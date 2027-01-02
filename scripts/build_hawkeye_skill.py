@@ -934,6 +934,63 @@ def build_hawkeye_skill_table(df: pd.DataFrame, min_balls: int = 60) -> pd.DataF
     return final
 
 
+def build_match_xw_table(oof_df: pd.DataFrame) -> pd.DataFrame:
+    """Build per-match, per-innings, per-player Deserved Figures (xR & xW) table for Match Centre.
+
+    Sorted by match_id (row_group_size=256) so Match Centre downloads ~15 KB via hyparquet range request.
+    """
+    d = oof_df.copy()
+    m_fs = d["is_false_shot"].notna() & d["xFS_phys"].notna()
+    d["fs_raw"] = np.where(m_fs, d["is_false_shot"].fillna(0.0), 0.0)
+    d["fs_exp"] = np.where(m_fs, d["xFS_phys"].fillna(0.0), 0.0)
+
+    # Batting rows (legal non-wide deliveries faced)
+    db = d[~d["is_wide"]].copy()
+    bat = db.groupby(["match_id", "innings", "batter_id"], as_index=False).agg(
+        player_name=("batter_name", "last"),
+        balls=("delivery_id", "size"),
+        runs=("runs_batter_c", "sum"),
+        x_runs=("xRuns_bat_phys", "sum"),
+        wkts=("is_bowler_wkt", "sum"),
+        x_wkts=("xWkt_phys", "sum"),
+        false_shots=("fs_raw", "sum"),
+        x_false_shots=("fs_exp", "sum"),
+    )
+    bat["role"] = "batter"
+    bat = bat.rename(columns={"batter_id": "player_id"})
+
+    # Bowling rows (all deliveries bowled)
+    bwl = d.groupby(["match_id", "innings", "bowler_id"], as_index=False).agg(
+        player_name=("bowler_name", "last"),
+        balls=("delivery_id", "size"),
+        runs=("runs_total_c", "sum"),
+        x_runs=("xRuns_phys", "sum"),
+        wkts=("is_bowler_wkt", "sum"),
+        x_wkts=("xWkt_phys", "sum"),
+        false_shots=("fs_raw", "sum"),
+        x_false_shots=("fs_exp", "sum"),
+    )
+    bwl["role"] = "bowler"
+    bwl = bwl.rename(columns={"bowler_id": "player_id"})
+
+    out = pd.concat([bat, bwl], ignore_index=True)
+    out = pd.DataFrame({
+        "match_id": out["match_id"].astype(str),
+        "innings": out["innings"].astype("int16"),
+        "role": out["role"].astype(str),
+        "player_id": out["player_id"].astype(str),
+        "player_name": out["player_name"].fillna("").astype(str),
+        "balls": out["balls"].astype("int32"),
+        "runs": out["runs"].round(0).astype("int32"),
+        "x_runs": out["x_runs"].round(1).astype("float64"),
+        "wkts": out["wkts"].round(0).astype("int32"),
+        "x_wkts": out["x_wkts"].round(2).astype("float64"),
+        "false_shots": out["false_shots"].round(0).astype("int32"),
+        "x_false_shots": out["x_false_shots"].round(1).astype("float64"),
+    })
+    return out.sort_values(["match_id", "innings", "role", "balls"], ascending=[True, True, True, False]).reset_index(drop=True)
+
+
 def print_verification_boards(final: pd.DataFrame, top_n: int = 10) -> None:
     """Print orthogonality diagnostics & Top-N Active and All-Time boards."""
     print(f"\n=== Output Verification: {len(final):,} rows | NaNs: {int(final.isna().sum().sum())} ===")
@@ -966,6 +1023,7 @@ def main() -> None:
     ap.add_argument("--espn-dir", default="espn_playbyplay/combined", help="Optional directory containing espn_balls_*.parquet, espn_matches.parquet, and espn_players.parquet for --hawkeye-dir enrichment")
     ap.add_argument("--out-skill", default="blog/hawkeye-skill.parquet", help="Output SNAPPY parquet path")
     ap.add_argument("--out-oof", default="", help="Optional per-delivery OOF physics predictions parquet (delivery_id, xRuns_phys, xRuns_bat_phys, xWkt_phys, xFS_phys)")
+    ap.add_argument("--out-match-xw", default="", help="Optional per-match Deserved Figures parquet (match-hawkeye-xw.parquet) for Match Centre")
     ap.add_argument("--max-date", default="2026-12-31", help="Inclusive upper match_date bound (frozen holdout guardrail)")
     ap.add_argument("--min-balls", type=int, default=60, help="Minimum Hawkeye balls to include in export")
     ap.add_argument("--verify", action="store_true", help="Run split-half validation and print Top-10 verification boards")
@@ -996,6 +1054,10 @@ def main() -> None:
         oof_path.parent.mkdir(parents=True, exist_ok=True)
         oof_export = pd.DataFrame({
             "delivery_id": oof_df["delivery_id"].astype(str),
+            "match_id": oof_df["match_id"].astype(str),
+            "innings": oof_df["innings"].astype("int16"),
+            "over_num": (oof_df["over"].astype("int16") + 1).astype("int16"),
+            "ball": oof_df["ball"].astype("int16"),
             "xRuns_phys": oof_df["xRuns_phys"].astype("float32"),
             "xRuns_bat_phys": oof_df["xRuns_bat_phys"].astype("float32"),
             "xWkt_phys": oof_df["xWkt_phys"].astype("float32"),
@@ -1003,6 +1065,13 @@ def main() -> None:
         })
         pq.write_table(pa.Table.from_pandas(oof_export, preserve_index=False), oof_path, compression="snappy")
         print(f"Wrote OOF physics predictions {oof_path} ({len(oof_export):,} balls, {oof_path.stat().st_size / 1024:.1f} KB, SNAPPY)")
+
+    if args.out_match_xw and str(args.out_match_xw).strip():
+        mxw_path = Path(args.out_match_xw)
+        mxw_path.parent.mkdir(parents=True, exist_ok=True)
+        mxw = build_match_xw_table(oof_df)
+        pq.write_table(pa.Table.from_pandas(mxw, preserve_index=False), mxw_path, compression="snappy", row_group_size=256)
+        print(f"Wrote Match Centre Deserved Figures {mxw_path} ({len(mxw):,} rows across {mxw['match_id'].nunique():,} matches, {mxw_path.stat().st_size / 1024:.1f} KB, SNAPPY)")
 
     if args.verify:
         print_verification_boards(final, top_n=10)

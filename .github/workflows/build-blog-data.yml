@@ -159,6 +159,9 @@ jobs:
           if gh release download espn-playbyplay -p "hawkeye-zone-baselines.json" -D blog/; then
             echo "Downloaded hawkeye-zone-baselines.json"
           fi
+          if gh release download espn-playbyplay -p "match-hawkeye-xw.parquet" -D blog/; then
+            echo "Downloaded match-hawkeye-xw.parquet"
+          fi
 
       - name: Aggregate
         run: Rscript scripts/build_blog_data.R

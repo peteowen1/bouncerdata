@@ -223,14 +223,20 @@ jobs:
             --unified-db "" \
             --hawkeye-dir espn_playbyplay/hawkeye_bundles \
             --espn-dir espn_playbyplay/combined \
-            --out-skill blog/hawkeye-skill.parquet
+            --out-skill blog/hawkeye-skill.parquet \
+            --out-oof blog/hawkeye_oof_phys.parquet \
+            --out-match-xw blog/match-hawkeye-xw.parquet
           if [ -f "blog/hawkeye-skill.parquet" ]; then
             gh release upload espn-playbyplay "blog/hawkeye-skill.parquet" --clobber
+          fi
+          if [ -f "blog/match-hawkeye-xw.parquet" ]; then
+            gh release upload espn-playbyplay "blog/match-hawkeye-xw.parquet" --clobber
           fi
           python scripts/build_hawkeye_pitchmaps.py \
             --unified-db "" \
             --hawkeye-dir espn_playbyplay/hawkeye_bundles \
             --espn-dir espn_playbyplay/combined \
+            --oof-parquet blog/hawkeye_oof_phys.parquet \
             --out blog/player-hawkeye.parquet
           if [ -f "blog/player-hawkeye.parquet" ]; then
             gh release upload espn-playbyplay "blog/player-hawkeye.parquet" --clobber

@@ -308,15 +308,33 @@ def _load_from_parquets(hawkeye_dir: Path, espn_dir: Path, oof_path: Path | None
     else:
         con.execute("CREATE TEMP TABLE _pstyle (player_id VARCHAR, bat_hand VARCHAR, bowl_cat VARCHAR)")
 
+    if oof_path is not None and oof_path.exists():
+        con.execute(f"""
+            CREATE TEMP TABLE _oof_p AS
+            SELECT * EXCLUDE (rn) FROM (
+                SELECT CAST(match_id AS VARCHAR) AS match_id,
+                       CAST(innings AS INTEGER) AS innings,
+                       CAST(over_num AS INTEGER) AS over_number,
+                       CAST(ball AS INTEGER) AS ball,
+                       xRuns_phys::DOUBLE AS x_runs_bowl,
+                       xRuns_bat_phys::DOUBLE AS x_runs_bat,
+                       xWkt_phys::DOUBLE AS x_wkt,
+                       ROW_NUMBER() OVER (PARTITION BY CAST(match_id AS VARCHAR), CAST(innings AS INTEGER), CAST(over_num AS INTEGER), CAST(ball AS INTEGER) ORDER BY delivery_id) AS rn
+                FROM read_parquet('{oof_path.as_posix()}')
+            ) WHERE rn = 1
+        """)
+    else:
+        con.execute("CREATE TEMP TABLE _oof_p (match_id VARCHAR, innings INTEGER, over_number INTEGER, ball INTEGER, x_runs_bowl DOUBLE, x_runs_bat DOUBLE, x_wkt DOUBLE)")
+
     con.execute("""
         CREATE TEMP TABLE _hk_balls AS
         SELECT d.* EXCLUDE (rn, match_id, innings, over_number, ball),
                pt.bat_hand AS batter_hand,
                pb.bowl_cat AS bowler_cat,
                CAST(NULL AS DOUBLE) AS raa,
-               CAST(NULL AS DOUBLE) AS x_runs_bowl,
-               CAST(NULL AS DOUBLE) AS x_runs_bat,
-               CAST(NULL AS DOUBLE) AS x_wkt
+               o.x_runs_bowl,
+               o.x_runs_bat,
+               o.x_wkt
         FROM (
             SELECT *,
                    ROW_NUMBER() OVER (
@@ -325,6 +343,11 @@ def _load_from_parquets(hawkeye_dir: Path, espn_dir: Path, oof_path: Path | None
                    ) AS rn
             FROM _joined
         ) d
+        LEFT JOIN _oof_p o
+          ON o.match_id = d.match_id
+         AND o.innings = d.innings
+         AND o.over_number = d.over_number
+         AND o.ball = d.ball
         LEFT JOIN _pstyle pt ON pt.player_id = d.batter_id
         LEFT JOIN _pstyle pb ON pb.player_id = d.bowler_id
         WHERE d.rn = 1
