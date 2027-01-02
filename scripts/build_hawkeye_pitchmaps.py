@@ -740,9 +740,56 @@ def build_zone_baselines(con: duckdb.DuckDBPyConnection) -> dict:
             if a[0] >= 20:
                 out["bowling"][sk][zkey] = _pack("bowling", *a)
 
+    # Batting per-shot baselines (career + per length|line zone) so Shot Value Profile compares vs peers playing that EXACT shot
+    shot_rows = con.execute("""
+        SELECT
+            shot_type,
+            COUNT(*)::INTEGER AS b,
+            SUM(runs_batter)::INTEGER AS r,
+            COUNT(*) FILTER (WHERE shot_control = 2)::INTEGER AS fs,
+            COUNT(*) FILTER (WHERE shot_control IN (1, 2))::INTEGER AS cn,
+            SUM(raa) FILTER (WHERE raa IS NOT NULL)::DOUBLE AS raa_sum,
+            COUNT(*) FILTER (WHERE raa IS NOT NULL)::INTEGER AS raa_n
+        FROM _hk_balls
+        WHERE wides = 0
+          AND shot_type IS NOT NULL AND shot_type <> ''
+        GROUP BY 1
+        HAVING COUNT(*) >= 30
+    """).fetchall()
+    shots_base: dict[str, list] = {}
+    for st, b, r, fs, cn, rsum, rn in shot_rows:
+        raa100 = round(100.0 * rsum / rn, 2) if (rn >= 20 and rsum is not None) else None
+        sr = round(100.0 * r / b, 2) if b > 0 else None
+        fs_pct = round(100.0 * fs / cn, 2) if cn >= 20 else None
+        shots_base[str(st)] = [int(b), raa100, sr, fs_pct]
+
+    zshot_rows = con.execute("""
+        SELECT
+            pitch_length || '|' || pitch_line AS zkey,
+            shot_type,
+            COUNT(*)::INTEGER AS b,
+            SUM(runs_batter)::INTEGER AS r,
+            SUM(raa) FILTER (WHERE raa IS NOT NULL)::DOUBLE AS raa_sum,
+            COUNT(*) FILTER (WHERE raa IS NOT NULL)::INTEGER AS raa_n
+        FROM _hk_balls
+        WHERE wides = 0
+          AND shot_type IS NOT NULL AND shot_type <> ''
+          AND pitch_length IN ('SHORT','SHORT_OF_A_GOOD_LENGTH','GOOD_LENGTH','FULL','YORKER','FULL_TOSS')
+          AND pitch_line IN ('WIDE_OUTSIDE_OFFSTUMP','OUTSIDE_OFFSTUMP','ON_THE_STUMPS','DOWN_LEG','WIDE_DOWN_LEG')
+        GROUP BY 1, 2
+        HAVING COUNT(*) >= 30
+    """).fetchall()
+    zone_shots_base: dict[str, dict[str, list]] = defaultdict(dict)
+    for zkey, st, b, r, rsum, rn in zshot_rows:
+        raa100 = round(100.0 * rsum / rn, 2) if (rn >= 20 and rsum is not None) else None
+        sr = round(100.0 * r / b, 2) if b > 0 else None
+        zone_shots_base[str(zkey)][str(st)] = [int(b), raa100, sr]
+
     return {
         "batting": dict(out["batting"]),
         "bowling": dict(out["bowling"]),
+        "shots": shots_base,
+        "zone_shots": dict(zone_shots_base),
     }
 
 
