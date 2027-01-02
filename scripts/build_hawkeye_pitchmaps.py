@@ -637,12 +637,122 @@ def build_profiles(con: duckdb.DuckDBPyConnection, min_balls: int = 15) -> pd.Da
     return pd.DataFrame(rows)
 
 
+def build_zone_baselines(con: duckdb.DuckDBPyConnection) -> dict:
+    """Compute league-wide Hawkeye length x line baselines per role, format, and matchup.
+
+    Output schema (compact JSON ~8-12 KB):
+      {
+        "batting": { "ALL": { "LEN|LINE": [balls, raa_100, sr, fs_pct, bnd_pct] }, "TEST": ..., "ALL|PACE": ..., ... },
+        "bowling": { "ALL": { "LEN|LINE": [balls, raa_100, econ, fs_pct, wkt_pct] }, "TEST": ..., "ALL|RHB": ..., ... }
+      }
+    """
+    out: dict[str, dict[str, dict[str, list]]] = {"batting": defaultdict(dict), "bowling": defaultdict(dict)}
+
+    def _pack(role: str, b: int, r: int, w: int, f4: int, s6: int, fs: int, cn: int, raa_sum: float | None, raa_n: int) -> list:
+        raa100 = round(100.0 * raa_sum / raa_n, 2) if (raa_n >= 20 and raa_sum is not None) else None
+        rate = round((6.0 * r / b) if role == "bowling" else (100.0 * r / b), 2) if b > 0 else None
+        fs_pct = round(100.0 * fs / cn, 2) if cn >= 20 else None
+        extra = round((100.0 * w / b) if role == "bowling" else (100.0 * (f4 + s6) / b), 2) if b > 0 else None
+        return [int(b), raa100, rate, fs_pct, extra]
+
+    # Batting baselines (legal non-wide balls faced)
+    bat_rows = con.execute("""
+        SELECT
+            fmt,
+            COALESCE(bowler_cat, '') AS mu,
+            pitch_length,
+            pitch_line,
+            COUNT(*)::INTEGER AS b,
+            SUM(runs_batter)::INTEGER AS r,
+            COUNT(*) FILTER (WHERE is_wicket AND wicket_kind NOT IN ('run out','retired out','retired hurt','retired not out','obstructing the field','timed out','handled the ball'))::INTEGER AS w,
+            COUNT(*) FILTER (WHERE is_four)::INTEGER AS f4,
+            COUNT(*) FILTER (WHERE is_six)::INTEGER AS s6,
+            COUNT(*) FILTER (WHERE shot_control = 2)::INTEGER AS fs,
+            COUNT(*) FILTER (WHERE shot_control IN (1, 2))::INTEGER AS cn,
+            SUM(raa) FILTER (WHERE raa IS NOT NULL)::DOUBLE AS raa_sum,
+            COUNT(*) FILTER (WHERE raa IS NOT NULL)::INTEGER AS raa_n
+        FROM _hk_balls
+        WHERE wides = 0
+          AND pitch_length IN ('SHORT','SHORT_OF_A_GOOD_LENGTH','GOOD_LENGTH','FULL','YORKER','FULL_TOSS')
+          AND pitch_line IN ('WIDE_OUTSIDE_OFFSTUMP','OUTSIDE_OFFSTUMP','ON_THE_STUMPS','DOWN_LEG','WIDE_DOWN_LEG')
+        GROUP BY 1, 2, 3, 4
+    """).fetchall()
+
+    bat_acc: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(lambda: [0, 0, 0, 0, 0, 0, 0, 0.0, 0]))
+    for fmt, mu, plen, plin, b, r, w, f4, s6, fs, cn, rsum, rn in bat_rows:
+        zkey = f"{plen}|{plin}"
+        slices = ["ALL"]
+        if fmt in ("TEST", "ODI", "T20"):
+            slices.append(fmt)
+        if mu in ("PACE", "SPIN"):
+            slices.append(f"ALL|{mu}")
+            if fmt in ("TEST", "ODI", "T20"):
+                slices.append(f"{fmt}|{mu}")
+        for sk in slices:
+            a = bat_acc[sk][zkey]
+            a[0] += int(b); a[1] += int(r); a[2] += int(w); a[3] += int(f4); a[4] += int(s6)
+            a[5] += int(fs); a[6] += int(cn); a[7] += float(rsum or 0.0); a[8] += int(rn)
+
+    for sk, zmap in bat_acc.items():
+        for zkey, a in zmap.items():
+            if a[0] >= 20:
+                out["batting"][sk][zkey] = _pack("batting", *a)
+
+    # Bowling baselines (bowler RAA = -raa)
+    bowl_rows = con.execute("""
+        SELECT
+            fmt,
+            COALESCE(batter_hand, '') AS mu,
+            pitch_length,
+            pitch_line,
+            COUNT(*)::INTEGER AS b,
+            SUM(runs_total)::INTEGER AS r,
+            COUNT(*) FILTER (WHERE is_wicket AND wicket_kind NOT IN ('run out','retired out','retired hurt','retired not out','obstructing the field','timed out','handled the ball'))::INTEGER AS w,
+            COUNT(*) FILTER (WHERE is_four)::INTEGER AS f4,
+            COUNT(*) FILTER (WHERE is_six)::INTEGER AS s6,
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_control = 2)::INTEGER AS fs,
+            COUNT(*) FILTER (WHERE wides = 0 AND shot_control IN (1, 2))::INTEGER AS cn,
+            SUM(-raa) FILTER (WHERE raa IS NOT NULL)::DOUBLE AS raa_sum,
+            COUNT(*) FILTER (WHERE raa IS NOT NULL)::INTEGER AS raa_n
+        FROM _hk_balls
+        WHERE pitch_length IN ('SHORT','SHORT_OF_A_GOOD_LENGTH','GOOD_LENGTH','FULL','YORKER','FULL_TOSS')
+          AND pitch_line IN ('WIDE_OUTSIDE_OFFSTUMP','OUTSIDE_OFFSTUMP','ON_THE_STUMPS','DOWN_LEG','WIDE_DOWN_LEG')
+        GROUP BY 1, 2, 3, 4
+    """).fetchall()
+
+    bowl_acc: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(lambda: [0, 0, 0, 0, 0, 0, 0, 0.0, 0]))
+    for fmt, mu, plen, plin, b, r, w, f4, s6, fs, cn, rsum, rn in bowl_rows:
+        zkey = f"{plen}|{plin}"
+        slices = ["ALL"]
+        if fmt in ("TEST", "ODI", "T20"):
+            slices.append(fmt)
+        if mu in ("RHB", "LHB"):
+            slices.append(f"ALL|{mu}")
+            if fmt in ("TEST", "ODI", "T20"):
+                slices.append(f"{fmt}|{mu}")
+        for sk in slices:
+            a = bowl_acc[sk][zkey]
+            a[0] += int(b); a[1] += int(r); a[2] += int(w); a[3] += int(f4); a[4] += int(s6)
+            a[5] += int(fs); a[6] += int(cn); a[7] += float(rsum or 0.0); a[8] += int(rn)
+
+    for sk, zmap in bowl_acc.items():
+        for zkey, a in zmap.items():
+            if a[0] >= 20:
+                out["bowling"][sk][zkey] = _pack("bowling", *a)
+
+    return {
+        "batting": dict(out["batting"]),
+        "bowling": dict(out["bowling"]),
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build per-player Hawkeye pitchmaps & visual profiles (player-hawkeye.parquet)")
     ap.add_argument("--unified-db", default="bouncer.duckdb", help="Path to DuckDB containing cricinfo_unified.deliveries (pass '' to use --hawkeye-dir)")
     ap.add_argument("--hawkeye-dir", default="", help="Fallback directory containing cricinfo_balls_*.parquet")
     ap.add_argument("--espn-dir", default="espn_playbyplay/combined", help="Directory containing espn_balls_*.parquet for ESPN player ID join")
     ap.add_argument("--out", default="blog/player-hawkeye.parquet", help="Output SNAPPY parquet path")
+    ap.add_argument("--baselines-out", default="", help="Output path for league zone baselines JSON (defaults to sibling hawkeye-zone-baselines.json)")
     ap.add_argument("--min-balls", type=int, default=15, help="Minimum Hawkeye batting or bowling balls to include player")
     args = ap.parse_args()
 
@@ -659,6 +769,7 @@ def main() -> None:
         n_balls = con.execute("SELECT COUNT(*) FROM _hk_balls").fetchone()[0]
         n_pitch = con.execute("SELECT COUNT(*) FROM _hk_balls WHERE pitch_line IS NOT NULL AND pitch_length IS NOT NULL").fetchone()[0]
         df = build_profiles(con, min_balls=args.min_balls)
+        baselines = build_zone_baselines(con)
     finally:
         con.close()
 
@@ -672,6 +783,19 @@ def main() -> None:
         f"Wrote {out_path} ({len(df):,} players from {n_balls:,} Hawkeye balls / {n_pitch:,} pitchmap balls | "
         f"{size_kb:.1f} KB SNAPPY, row_group_size=128) in {time.time() - t0:.1f}s"
     )
+
+    base_path = Path(args.baselines_out) if args.baselines_out else (out_path.parent / "hawkeye-zone-baselines.json")
+    has_raa = any(
+        cell[1] is not None
+        for role_map in baselines.values()
+        for slice_map in role_map.values()
+        for cell in slice_map.values()
+    )
+    if has_raa or not base_path.exists():
+        base_path.write_text(json.dumps(baselines, separators=(",", ":")), encoding="utf-8")
+        print(f"Wrote {base_path} ({base_path.stat().st_size / 1024.0:.1f} KB, has_raa={has_raa})")
+    else:
+        print(f"Skipped overwriting {base_path} (no RAA column in parquet-only mode)")
 
 
 if __name__ == "__main__":
